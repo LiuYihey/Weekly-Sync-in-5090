@@ -1794,3 +1794,65 @@ cannot open '.../.git/worktrees/nanobody/FETCH_HEAD': Permission denied
 - **前端端到端验收**：强刷浏览器确认三项可见效果 —— ①thinking 读秒不因箭头出现而重置；②点停止后工具卡立即变"已停止"且呼吸动效消失；③刷新 / 切走切回会话状态一致无残留进行中指示
 - **回归 3 项既有失败测试**：`test_agent_action_parser.py` 仍有 3 项改动前既有失败（前端字面量断言、靶点区间夹具、PyYAML 键引号风格），需改为语义化断言
 - **沿用上期未完项**：构建与部署流程固化（前端构建 → 同步 `Backend/static` 写进 Makefile/CI）；`Backend/main.py` 残留的模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环；Landing 开场动画在真实 GPU 下复测帧率与可访问性收尾
+
+## 汇报日期 2026-11-25 ~ 2026-11-29：工具卡终态三层收口（中止后不再残留 running 动效）+ Agent 文件系统沙箱权限单页文档 + 虚拟路径契约与自研 Sandbox MCP 实现关系澄清
+
+> 本轮主线是**把上一轮"中止终态收敛"的修复做彻底**。上一轮只在内存侧收敛（`finalizeInterrupted()`），结果后台轮询拿到的服务端旧快照会把状态**覆盖回 `running`** —— 用户反馈"这个图标没变化啊"，实测确认是真 bug 而非观感问题。本轮改为**内存侧 + 存储快照侧 + 后端落盘侧三层同时收口**，并沉淀成前端工程规则。副线是产出一份**可对外讲解**的《Agent 文件系统权限控制》单页文档，以及把"虚拟路径契约 / 读写权限 / Filesystem MCP"三者的实现关系讲清楚。
+
+### 工作内容
+
+**一、中止后工具卡仍显示 running 动效——根因定位与三层收口修复（`Interface/src/lib/streamMessages.js` + `Interface/src/components/AgentChat.jsx` + `Backend/main.py`）**
+
+- **用户现象**：点击停止后，工具卡图标保持绿色呼吸动效不消失；用户原话「`div` 这个图标没变化啊」。
+- **根因**：上一轮修复的 `finalizeInterrupted()` 只作用于**内存中的消息数组**。但 `AgentChat.jsx` 有一条**后台轮询**链路（会话未在流式时定期拉 `/agent/sessions/{id}`），合并服务端快照时会把内存里已收敛的 `cancelled` 状态**重新写回 `running`**——即"已收敛的终态被旧快照反向覆盖"。另外还有一个更底层的渲染 bug：工具卡状态取值写成 `msg.status || (search_pubmed ? 'running' : (msg.summary != null ? 'done' : 'running'))`，**缺失状态会被 fallback 成 `running`**，这正是"卡片永远转下去"的直接原因。
+- **取证**：直接扫描 `runtime/agent_sessions.db`（193 个会话）的 `messages` / `metadata_json` 两列，确认落盘数据里确实存在脏状态——`15a4ee85` / `db19aeee` / `2a4a97ea` 三个会话各有 1 张 `status: "running"` 的 `search_pubmed` 卡；同时确认 `in_progress` 标记会话数为 0（不存在被钉死的生成中会话）。
+- **修复一（存储快照侧）**：新增 `Interface/src/lib/streamMessages.js` → `settleStaleToolcards(messages)`，把来自存储快照的 `running` 工具卡置为 `cancelled`、`_streaming` 的推理行收尾。**关键判据**：真正在执行的卡片由**实时 SSE 事件**驱动，永远不会来自数据库；数据库里的 `running` 只意味着"某个进程曾打开过这张卡"而 close 事件随死流丢失。
+- **修复二（前端接入点全覆盖）**：在 `AgentChat.jsx` 的 **6 个存储快照入口**全部接入该函数——`sessionMessagesFromServer()`、会话加载分支、localStorage 初始 state、`mergeSessionMessages()`（新增 `settle` 开关，**只有非流式状态才允许收敛**，避免误伤正在跑的卡）、后台轮询合并点、`refreshSessionFromServer()`。
+- **修复三（渲染层去 fallback）**：状态取值改为 `msg.status || (search_pubmed && isSearching ? 'running' : 'done')`，**缺失状态按终态渲染**，杜绝"未知即存活"的错误推断。
+- **修复四（后端落盘侧）**：新增 `Backend/main.py` → `_settle_stale_toolcards(session)`，在 `_normalize_session_transcript()` 中与 `_dedupe_session_messages` / `_sync_launch_ack_message` 并列执行；会话若 `metadata["in_progress"]` 为真则跳过（正在生成不算陈旧）。作用是**让存储本身不再携带假状态**，而不是每次都靠前端兜底。
+
+**二、前端工程规则沉淀：`.cursor/rules/frontend-stream-state-lifecycle.mdc` 增补第 6、7 条**
+
+- 新增**第 6 条「持久化不是终态来源」**：落盘/缓存的 `running` 不代表"现在还在跑"；任何从存储恢复的入口（页面加载、会话切换、后台轮询 merge）都必须把 `running` 收敛为终态；同时明确**反向覆盖同样禁止**——已收敛的终态不得被旧快照重新写回 `running`（这正是本轮 bug 的准确表述）。
+- 新增**第 7 条验收标准**：在任意时刻停止生成，UI 一帧内不再出现 `running` 或闪烁动效；**刷新页面、切走再切回同一会话、等待一次后台轮询之后**，状态都一致且无残留进行中指示。
+- 参考实现清单同步补齐 `streamMessages.js → settleStaleToolcards()` 与 `Backend/main.py → _settle_stale_toolcards()` 两处。
+
+**三、Agent 文件系统权限控制单页文档（新增 `docs/AGENT_FILESYSTEM_SANDBOX.html`，725 行 / 37 KB）**
+
+- **面向对象**：需要向他人讲清"我们到底怎么管住 Agent 的文件系统"的场景，因此做成**单页可分享 HTML**（含 sticky 目录、章节滚动进度、响应式断点、逐章 reveal 动效），并额外导出 `AGENT_FILESYSTEM_SANDBOX.html.zip` 分发包。
+- **12 个章节**：00 总览（五层纵深堆叠图）→ 01 虚拟路径契约 → 02 路径解析与越界拒绝 → 03 进程与资源容器（bwrap + rlimit + 环境变量白名单）→ 04 Landlock 内核裁决（含"规则如何被翻译成内核权限位"）→ 05 seccomp 网络封锁 → 06 PEP 578 审计钩事件矩阵 → 07 results 纵向隔离 → 08 输出侧与产物注册 → 09 降级矩阵 → 10 已知边界 → 11 代码索引。
+- **文档口径修正**：① header 统计条原用 `.meta b { display: block }` 导致数字被拆成两行折行，改为 `display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr))` 并去掉 `b` 的块级声明；② "90s 代码执行上限" 改为"**90s 分析代码上限**"，并在第 02 章末尾补"作用域"说明块——90s **只作用于沙箱内分析代码**，模型推理走平台队列不经过沙箱（沙箱内禁网络、禁子进程，用户代码本就无法调用模型），因此不影响 `predict_structure`（轮询 900s）、`run_model`（300–1800s）等正常功能。
+
+**四、虚拟路径契约 / 读写权限 / Filesystem MCP 三者关系澄清（新增 `docs/stdio MCP server.md`，75 行）**
+
+- **一次调用的完整链路**：LLM 发 `read_file` → 执行器 `sandbox_tools.py` → 后端桥接 `_make_sandbox_call_tool()`（连接建立时固定 `allowed_runs`）→ `mcp_client.py` 找到该用户的 stdio MCP 进程发 JSON-RPC → `mcp_server` 分发到 `_resolve(vpath, write)` 做契约解析 + 权限判定 → 若应用层放行但内核不允许，Landlock 在 `open()` 处直接返回 `EPERM`。
+- **三个关键配合点**：① 契约**有两份实现**（`paths.py` 后端侧 / `mcp_server._resolve` 沙箱进程内自包含版），刻意不共享代码——沙箱进程一旦 `import Backend`，攻击面就从 8 个工具扩大到整个平台；代价是改前缀规则要同步两处，这被明确标注为该设计最现实的维护风险。② 权限在**语义层 / 数据层 / 强制层**各表达一次且互不替代，一致性由"使用同一份目录清单"保证（应用层放行什么内核就放行什么，应用层拒绝的只会更深不会更浅）。③ 同一个 `results/` 有两套视图（工具 API 语境 vs 用户代码语境），通过软链 + realpath 对齐，只读性由 Landlock 目标目录只读、审计钩 realpath 判定、禁用 `os.symlink/os.link` 三件事共同保证。
+- **与官方 Filesystem MCP 的区别**：官方 `@modelcontextprotocol/server-filesystem` 只做"允许目录列表"，单租户纯路径白名单；我们自建 `proteincraft-sandbox-fs` 是因为需要官方版本不具备的四件事——虚拟命名空间（模型看不到真实路径）、按用户隔离进程与目录、`results/` 的 run 级所有权、内核层强制。
+- **结论**：**是自研**。自研部分是 Sandbox MCP 与策略层（`mcp_server.py` / `mcp_client.py` / `runner.py` + 8 个工具）；**内核强制部分由 Linux 提供**（Landlock / seccomp / bwrap，这三个模块只是 ctypes 封装）。`run_analysis_code` 在同进程派生子进程，继承 Landlock/seccomp 与 bwrap 容器，因此不另建隔离。
+
+### 结果与产出
+
+- **提交**：`3d0f929`（ProteinCraft-Agents，2026-11-25 19:56），**5 文件 +87 / −17**；其中 `Backend/main.py` +23、`Interface/src/lib/streamMessages.js` +24（新增）、`Interface/src/components/AgentChat.jsx` +49/−17、静态产物 `index-BSaD4dHq.js → index-oHP4i4r9.js`。
+- **上一期"工作区未提交"事项已闭环**：`554f03c`（2026-11-25 19:44，27 文件 +1405/−224）与 `3d0f929` 已入库。
+- **新增文档**：`docs/AGENT_FILESYSTEM_SANDBOX.html`（725 行 / 37 KB / 12 章节 / 6 张表格 / 5 层堆叠卡片）+ `docs/stdio MCP server.md`（75 行），另有 `AGENT_FILESYSTEM_SANDBOX.html.zip`（138 KB）分发包。
+- **前端构建同步**：`npm run build` 后 rsync 至 `Backend/static`，最新产物 `assets/index-oHP4i4r9.js` + `assets/index-B4mpUxc7.css`；已核对 `Backend/static/index.html` 引用的 hash 与磁盘产物**完全一致**，无旧 bundle 残留。
+- **测试验证**：前端 `npm run test:unit` → **56 / 56 全通过**（5 个 suite，80.9 ms）；`python -m py_compile Backend/main.py` 通过；`settleStaleToolcards` 行为验证为 `cancelled | done | streaming=false` 且不改动入参数组。
+- **静态结构校验**：`AGENT_FILESYSTEM_SANDBOX.html` 经 `html.parser` 解析通过，表格数 / 层级卡片数 / sticky 目录 / 响应式断点均核对一致。
+
+### 遇到的问题及解决
+
+- **"点停止后图标没变化"（用户第二次反馈）**：上一轮判定为"状态机缺终态"并做了内存侧收敛，但**根因只覆盖了一半**——存储快照侧的后台轮询会把终态覆盖回 `running`，且渲染层本身还有"缺失状态 fallback 成 running"的隐患。改为三层同时收口，并用**扫描数据库找脏数据**的方式验证修复对象真实存在（而不是只在前端打补丁）。
+- **文档 header 统计条折行**：初判为容器宽度不足，实际根因是 `.meta b { display: block }` 把数字变成块级元素、独占一行。改 CSS 即解，不是布局容器问题。
+- **"超过一分半就拒绝会不会影响正常功能"（用户提问）**：查证 `run_analysis_code` 的 90s 超时作用域后确认——它**只作用于沙箱内 Python 分析代码**；模型推理不经过沙箱（`predict_structure` 走平台 job 队列 + 900s 轮询，`run_model` 300–1800s）。已在文档中补"作用域"说明块，避免后续读者误判。
+- **浏览器插件不可用导致无法实机截图验收**：browser 子代理返回 `ConnectionRefused`（Chrome UDS 不可连）。文档页的**渲染效果未做实机截图验证**，改为静态结构校验（章节 / 表格 / 断点 / 解析器校验）；临时 `python -m http.server 8811` 已停止（进程数确认 0）。
+- **规则跨 Agent 共享机制查证**（延续上期结论）：确认 `.cursor/` 与 `.trae/` 均被 `.gitignore` 第 152–153 行忽略，新规则文件未入库；四种加载模式（Always Apply / Apply to Specific Files / Apply Intelligently / Apply Manually）已核实；**不存在**被自动读取的 `.agents/` 目录约定，跨工具通用的是根目录 `AGENTS.md`。
+
+### 下一步计划
+
+- **后端重启使新逻辑生效**：`_settle_stale_toolcards()` 与 GPU 显存预检需重启后端进程才加载。已确认库中 `in_progress` 会话数为 0（无生成中对话被打断），重启安全。
+- **浏览器端实机验收三项可见效果**（需用户浏览器可用）：① thinking 读秒不因箭头出现而重置；② 点停止后工具卡立即变"已停止"且呼吸动效消失；③ 刷新 / 切走切回 / 等一轮后台轮询后状态一致、无残留 running。强刷时注意 bundle 为 `assets/index-oHP4i4r9.js`（旧 hash 即为缓存旧资源）。
+- **落库残留脏数据**：库中 3 条历史 `search_pubmed` 残留 running 卡（会话 `15a4ee85` / `db19aeee` / `2a4a97ea`）将在后端重启后由 `_normalize_session_transcript()` 自动收敛为 `cancelled` 并落盘。
+- **跨 Agent 共享 rule 的方案落地（待决策）**：① 根 `AGENTS.md`（始终生效、跨工具通用）；② `.cursor/rules` + `.trae/rules` 各存一份（各自原生、可带 globs）；③ 单一正文 + 薄指针文件。当前新规则只在 `.cursor/rules/` 且该目录被 gitignore。
+- **新增文档入库**：`docs/AGENT_FILESYSTEM_SANDBOX.html` 与 `docs/stdio MCP server.md` 目前仍是未跟踪状态，需与后续改动一并提交。
+- **回归 3 项既有失败测试**：`test_agent_action_parser.py` 仍有 3 项改动前既有失败（前端字面量断言、靶点区间夹具、PyYAML 键引号风格），需改为语义化断言。
+- **沿用上期未完项**：构建与部署流程固化（前端构建 → 同步 `Backend/static` 写进 Makefile/CI）；`Backend/main.py` 残留的模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环；Landing 开场动画在真实 GPU 下复测帧率与可访问性收尾
