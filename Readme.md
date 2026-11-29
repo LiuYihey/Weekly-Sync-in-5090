@@ -1856,3 +1856,75 @@ cannot open '.../.git/worktrees/nanobody/FETCH_HEAD': Permission denied
 - **新增文档入库**：`docs/AGENT_FILESYSTEM_SANDBOX.html` 与 `docs/stdio MCP server.md` 目前仍是未跟踪状态，需与后续改动一并提交。
 - **回归 3 项既有失败测试**：`test_agent_action_parser.py` 仍有 3 项改动前既有失败（前端字面量断言、靶点区间夹具、PyYAML 键引号风格），需改为语义化断言。
 - **沿用上期未完项**：构建与部署流程固化（前端构建 → 同步 `Backend/static` 写进 Makefile/CI）；`Backend/main.py` 残留的模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环；Landing 开场动画在真实 GPU 下复测帧率与可访问性收尾
+
+---
+
+## 汇报日期 2026-11-29：Landing 首屏响应式重构（分子插入文案中间）+ 陈旧「conditional flow matching」表述清理 + 开场动画标题字号 Bug 修复
+
+> 本轮主线是**Landing 首屏在窄屏下的自适应重构**。用户反馈两个具体问题：一是页面向下变窄时 3D 蛋白质分子与标题文字发生**重叠**；二是分子的位置虽能下移，但分子尺寸不变而文字被压缩得过多，视觉比例失调。诉求明确为「**避免重叠 → 将分子插入标题与正文之间 → 分子与文字的大小比例保持协调 → 兼容手机端**」。同时要求**桌面端（≥1200px）初始布局与 GitHub 检查点完全不变**。副线是清理平台级文案中「conditional flow matching」的**历史残留表述**（该技术只是最初以 Proteina-Complexa 为基础搭建平台时的单一骨干，不应再被描述为整个平台的方法论），以及修复开场动画中标题被渲染为 16px 的样式 Bug。
+
+### 工作内容
+
+**一、Landing 首屏 DOM 结构重构：从 flex 双栏改为 Grid 命名区域（`Interface/src/pages/LandingPage.jsx`）**
+
+- 原结构为 `<section class="flex flex-col md:flex-row gap-12 md:gap-20">` + 两个 `flex-1` 子列，窄屏靠 `flex-col` 自然堆叠，桌面靠 `md:flex-row` 并排。问题在于**并排阈值（768px）远低于真正不重叠所需的阈值**，在 768–1200px 区间两栏被强行挤在一行内，必然重叠。
+- 重构为 `.hero-grid` 网格容器，用 `grid-template-areas` 显式声明三个区域：`'headline' / 'visual' / 'body'`。窄屏下按**标题 → 分子 → 正文 → CTA** 顺序纵向排列，分子正好落在用户要求的位置（"The AI Agent for …" 与 "Design, build, and evaluate …" 之间）。
+- 左侧原有包裹层 `.hero-left` 在窄屏下设 `display: contents`，**溶解掉自身的盒模型**，使其两个子元素（`.hero-headline` 与 `.hero-body`）能分别落到不同网格区域；若不溶解，标题与正文会被锁在同一网格单元内、分子无法插入其间。
+- 桌面分支（`@media (min-width: 1200px)`）把 `.hero-grid` 切回 **flex 双栏**（`flex: 1 1 0%` 等宽两列 + `gap: 80px`），**逐项还原检查点的原始几何**：标题 72px / `line-height: 1`、分子画布 500px 高且 `padding-left: 160px`、两列垂直居中、section 上下 `padding: 128px`。
+- 新增 `.hero-visual--auth` 变体：登录卡片展开时画布区改为 `height: auto` + `min-height`，避免 3D 容器固定高度把登录卡压扁。
+- 模型滚动条的左右渐隐遮罩宽度由固定 `120px` 改为 `clamp(32px, 9vw, 120px)`——手机上 120px 遮罩几乎盖住整个可视区，导致 marquee 几乎不可读。
+
+**二、比例协调：字号与画布高度全部改为随视口连续插值（`Interface/src/index.css`，新增 114 行）**
+
+- 用户反馈"分子移到下方同时大小不变，但文字变小了很多，视觉上不协调"。解法是让**两者按同一套视口插值曲线同步缩放**：
+  - 标题字号 `clamp(2rem, 6.2vw, 4rem)`（32px @390 → 64px @1023 → 72px @1200+）；画布高度 `clamp(240px, 52vw, 330px)`（手机段）→ `clamp(320px, 40vw, 440px)`（≥768px）→ 固定 500px（≥1200px）。二者比值在整个区间内保持稳定。
+- 首屏顶部留白改为**线性插值**：`clamp(40px, calc(13.9vw - 14.2px), 128px)`。这条表达式被特意构造成**在 1023px 处恰好等于 128px**，再向窄屏线性收缩到 40px（390px 处）。用 `clamp` + `vh` 会导致断点前出现跳变，故改用 `vw` 的线性 `calc`。
+- CTA 间距同步自适应：`clamp(20px, calc(2.47vw + 10.4px), 40px)`（20px @360/390 → 25.2px @600 → 29.4px @768 → 35.7px @1024 → 40px @≥1200，与原 `mt-6 + pt-4` 的 40px 一致）。
+- 桌面端锚点滚动定位修正：为 `#literature-agent / #design-agent / #how-it-works / #models` 增加 `scroll-margin-top: 88px`，避免 68px 粘性头部遮挡锚点目标。
+
+**三、3D 分子渲染随容器尺寸同步（`Interface/src/components/landing/Hero3DViewer.jsx`）**
+
+- 画布高度改由 CSS 接管（原为 `minHeight: 400` 内联值），组件内新增 `ResizeObserver` 监听容器尺寸变化，在 rAF 中调用 `viewer.resize()` + `viewer.render()`，保证 WebGL 视口与分子**表观尺度**同步，容器高度变化时不会拉伸或裁切。
+- 补充一次性的首帧重同步：`applyModel()` 之后在 rAF 中再执行一次 `resize()` + `render()`。原因是画布可能在响应式高度稳定前就创建，直接渲染会写入**过期的 GL buffer**（表现为首帧空白/比例不对）。
+- 卸载时 `disconnect()` observer 并取消挂起的 rAF，避免内存泄漏。
+
+**四、清理「conditional flow matching」历史残留表述（`Interface/src/i18n/LanguageContext.jsx`，中英各 3 处）**
+
+- `landing_hero_desc`：`via conditional flow matching` → `with agent-orchestrated generative models`；中文"通过条件流匹配"→"由智能体编排生成模型"。
+- `landing_step2_desc`：`orchestrates conditional flow matching models` → `orchestrates multiple generative backbones`；中文"自主编排条件流匹配模型…全新主链"→"自主编排多种生成模型…全新蛋白质主链"。
+- `wizard_scene_protein_desc`：`via flow matching` → `with generative models`；中文"通过流匹配"→"通过生成式模型"。
+- **保留不动**：`backbone_proteina_desc`（"条件流匹配的从头骨架生成"）与 `backbone_rfd4_desc`——这两条描述的是 **Proteina-Complexa / RFD4-Proteina 这两个具体骨干本身的技术事实**，表述准确，不属于平台级过度概括。
+- 改写时控制**字数与原句相当**（英文明细段长度基本持平），避免前端文案区排版发生跳变。
+
+**五、开场动画标题 16px Bug 修复**
+
+- 现象：Landing 开场动画（SwarmIntro）中，标题以约 16px 的极小字号渲染，而其下方的正文仍是正常大字号，视觉严重失衡。
+- 根因：样式写成了**后代选择器** `.hero-headline .hero-title { font-size: … }`。而 `SwarmIntro` 会把实时 DOM 节点**克隆**进 `.swarm-stage` 舞台，克隆节点位于 `.hero-headline` **之外**，选择器不匹配 → 标题回落到浏览器默认 16px；正文因使用 Tailwind 类（`text-lg md:text-xl`）不受影响，故只有标题被缩小。
+- 修复：把选择器改为**类选择器** `.hero-title`，并在 ≥1200px 分支同步改为 `.hero-title { font-size: 4.5rem; line-height: 1; }`。修复后克隆节点与实时节点的计算字号完全一致：390px → 32px/32px，1024px → 63.488px/63.488px，1440px → 72px/72px（`line-height: 72px`，与检查点相同）。
+
+### 结果与产出
+
+- **提交**：`9beee28`（ProteinCraft-Agents，2026-11-29 20:47），**10 文件 +1025 / −66**。其中 `Interface/src/pages/LandingPage.jsx` +118/−、`Interface/src/index.css` +114（新增）、`Interface/src/components/landing/Hero3DViewer.jsx` +34/−、`Interface/src/i18n/LanguageContext.jsx` 12 处文案改动（中英各 3 句）；静态产物 `index-oHP4i4r9.js → index-KIGdb9X5.js`、`index-B4mpUxc7.css → index-BmgjnbSF.css`；同时入库上期遗留的 `docs/AGENT_FILESYSTEM_SANDBOX.html`（725 行）与 `docs/stdio MCP server.md`（76 行）及其 zip 分发包。
+- **桌面端零变更的硬证据**：以 Git 检查点 `3d0f929` 建 detached worktree，独立构建出原始 bundle（`index-oHP4i4r9.js`），在 **1200 / 1280 / 1366 / 1440 / 1536 / 1920** 六个宽度下逐项比对 `getBoundingClientRect`（标题 / 正文 / CTA / 首屏容器）与 `fontSize / lineHeight / letterSpacing / scrollWidth` 及 section 上下 padding，结果为 **IDENTICAL**（完全一致）。
+- **重叠问题的根因量化**：实测原版在 1000px 视口下标题文字右边缘到 x=664，而画布左边缘仅到 x=565（1150px 视口时画布才到 x=672），即**原布局在 ~1200px 以下必然重叠**。因此把双栏断点从 768px 上移到 **1200px** 是唯一能根除重叠的选择，而非靠调 padding 打补丁。
+- **响应式验证矩阵**：Playwright（chromium 1.61.0）在 360 / 390 / 600 / 683 / 768 / 1024 / 1100 / 1200 / 1280 / 1366 / 1440 / 1920 共 12 个宽度下截图 + 几何测量；手机端 390px 实测 `scrollWidth 375 ≤ clientWidth 390`，**无横向滚动**；开场动画在 683×735 与 390×844 下逐帧截图确认流程正常（标题打字 → 分子在标题与正文之间揭示 → 正文打字 → CTA 打字）。
+- **前端测试**：`npm run test:unit` → **56 / 56 全通过**（5 个 suite，79.5 ms）。
+- **部署产物一致性**：`Backend/static/index.html` 引用 `assets/index-KIGdb9X5.js` 与 `assets/index-BmgjnbSF.css`，与磁盘产物 hash 一致，无旧 bundle 残留；仓库工作区干净，本轮改动已全部入库并推送（`main` 与 `origin/main` 差异 0）。
+
+### 遇到的问题及解决
+
+- **"初始状态下的也改变了啊，我不是说了只改分子进入文字中间之后的间距吗"（用户第二次反馈）**：第一版用 `clamp(36px, 6vh, 64px)` 控制顶部留白，结果**在 1024px 断点刚过时留白就掉到 ~61px**，等于把"初始状态"也改了。修复方式是把断点位移到 1200px，并用 `calc(13.9vw - 14.2px)` 这条**恰好在 1023px 处等于 128px 的线性表达式**，使初始态严格不变、只有进入堆叠态后才连续收缩。
+- **"现在初始状态下的布局还是发生了变化，注意初始状态下正常电脑打开的布局完全不变"（用户第三次反馈）**：第二版引入了 `1.35fr / 1fr` 的非等宽网格 + `clamp()` 间距，导致 ≥1024px 时首屏 x 坐标、宽度、标题 `line-height`（1.08 → 1.1）与 section padding 全部漂移。修复方式是把 ≥1200px 分支**整体改回检查点的 flex 等宽双栏 + 固定 80px gap + `line-height: 1` + 128px padding**，并用 worktree 构建做逐项几何 A/B，直到六个宽度全部 IDENTICAL 为止。**教训**：响应式改造必须以"检查点可复现构建 + 几何量化比对"作为验收标准，而不是靠肉眼截图判断。
+- **开场动画标题 16px**：初判为 `SwarmIntro` 克隆时丢样式，实测字体大小不等说明克隆节点**根本没命中任何字号规则**——因为规则写成了后代选择器而克隆节点不在 `.hero-headline` 内。改为类选择器即解。
+- **Playwright 启动失败**：`symbol lookup error: /lib/x86_64-linux-gnu/libatspi.so.0: undefined symbol: g_once_init_leave_pointer`。根因是 TRAE 自带 `LD_LIBRARY_PATH` 中的 `libglib-2.0.so.0` 与系统 `libatspi` 冲突。解决：所有 Playwright 脚本以 `env -u LD_LIBRARY_PATH` 启动。
+- **Playwright 模块解析失败**：从 `/tmp` 运行脚本时 `import 'playwright'` 找不到模块。解决：改为绝对路径引入 `'/home/lyh/Liuyihey/ProteinCraft-Agents/Interface/node_modules/playwright/index.mjs'`。
+- **3D 分子首帧比例不对**：画布创建时容器高度尚未被响应式规则确定，WebGL 缓冲区尺寸过期。解决：在 `applyModel()` 之后追加一次 rAF 内的 `resize() + render()` 重同步，并用 `ResizeObserver` 持续跟随容器变化。
+
+### 下一步计划
+
+- **宽屏与超宽屏实机复核**：当前 ≥1200px 的"零变更"结论来自几何量化的自动比对（A/B IDENTICAL），建议在真实浏览器上对 1920px 与带浏览器缩放（125% / 150%）的组合做一次人眼终检。
+- **Windows / macOS 窄窗口与分屏场景**：Linux 侧已覆盖 360–1920px；Windows 窗口化拖拽时的连续缩放（含拖拽过程中的中间态）尚未实测。
+- **开场动画在真实 GPU 下的帧率与可访问性收尾**（延续上期未完项）：Swarm 打字动画在低端核显上的帧率，以及 `prefers-reduced-motion` 降级路径需补验收。
+- **文案口径一致性巡检**：本轮只清理了 Landing 与 Wizard 的 6 条平台级表述，建议对全站 i18n 文案做一次**"技术事实 vs 平台概括"的系统巡检**，避免其他位置仍存在把单一骨干技术当作平台方法论的表述。
+- **回归 3 项既有失败测试**：`test_agent_action_parser.py` 仍有 3 项改动前既有失败（前端字面量断言、靶点区间夹具、PyYAML 键引号风格），需改为语义化断言。
+- **沿用上期未完项**：后端重启使 `_settle_stale_toolcards()` 与 GPU 显存预检生效；浏览器端实机验收工具卡"已停止"终态；库中 3 条历史 `search_pubmed` 残留 running 卡待重启后自动收敛；跨 Agent 共享 rule 的方案落地（待决策）；构建与部署流程固化（前端构建 → 同步 `Backend/static` 写进 Makefile/CI）；`Backend/main.py` 残留的模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环
