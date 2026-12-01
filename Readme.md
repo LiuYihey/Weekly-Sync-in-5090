@@ -2040,3 +2040,119 @@ cannot open '.../.git/worktrees/nanobody/FETCH_HEAD': Permission denied
 - **链识别逻辑缺少专门单元测试**：目前只有端到端实验与离线验证支撑，建议为 `detect_binder_chain_id` / `detect_ligand_chain_id` 补含配体链、多链、refold 重标记的夹具。
 - **回归 2 项既有失败测试**：`tests/test_esmfold2_adapter.py` 的 cif2pdb 判定（rc=0 却报失败）需改为语义化断言。
 - **沿用上期未完项**：构建与部署流程固化（前端构建 → 同步 `Backend/static` 写进 Makefile/CI）；`Backend/main.py` 残留的模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环；跨 Agent 共享 rule 的方案落地（待决策）；Landing 开场动画在真实 GPU 下复测帧率与可访问性收尾
+
+---
+
+## 汇报日期 2026-12-01：HTS Agent 定位升级为 Experiment Agent + 双 subagent 前端一致性重构 + 文献 Agent 根因修复 + 验证指标目录缺陷修复
+
+> 本轮主线是**把 HTS Agent 重新定位为 Experiment Agent**，并以此为契机把 Literature Agent 与 Experiment Agent 这两个"同级子 Agent"的交互范式彻底统一（用户在多轮反馈中明确指出二者定位与业务逻辑高度相似，应共用最优组件设计）。用户以设计稿级别的精度提出 8 条要求，核心诉求是**去掉冗余、去掉框框、恢复有水准的英文次级标签、从生成源头消除多余小标题**。同时完成**两个真实场景在 Task History 的可见性验证**（Ligand Binder / AME Scaffold），并修复**文献 Agent 的重复总结 / 调研偏离主题 / 排序失败**三类问题。最后在复检中发现并修复了一处**验证指标目录的 YAML 结构缺陷**，并发现上一轮的前端改动在磁盘上被回退、本轮予以恢复。
+
+### 工作内容
+
+**一、HTS Agent 定位升级为 Experiment Agent（后端身份 + 全站文案）**
+
+- 后端身份（`Backend/main.py`，2 处）：`identity_name="ProteinCraft Experiment Agent"`、`identity_desc="an experiment-design assistant grounded in PubChem HTS assay-method evidence"`。
+- 提示词（`ProteinHarness/agents/hts/CORE.md`）：标题改为 `# ProteinCraft — Experiment Agent`，正文明确写入 **"HTS is the evidence source, not the agent identity"** 这一关键区分——HTS 只是证据来源，Agent 的身份是"实验设计助手"。
+- 派发链路文案（`ProteinHarness/tools/dispatch_hts_research.yaml`、`ProteinHarness/executors/hts_dispatch.py`、`ProteinHarness/agents/design/CORE.md`）：工具描述、派发卡落库文案、Design Agent 提示词小节标题中的 "HTS Agent" 统一改为 "Experiment Agent"。
+- 前端文案（`Interface/src/i18n/LanguageContext.jsx`，中英各一份）：tab 标签 `agent_tab_hts` 由 `'HTS'` → `'Experiment Agent'`；`hts_agent_title`、`hts_dispatch_title` 同步；`hts_agent_subtitle` 定为 `'HTS assay methods · protocols · reagents'`（把 HTS 降级为**副标题层**的一层描述，符合用户"保证简洁且层级清晰"的要求）。
+
+**二、Dispatch 卡片重构：去掉状态标记、去掉 Findings 外框、操作区右对齐（`Interface/src/components/AgentDispatchCard.jsx` 全量重写）**
+
+用户对上一版卡片的三点否定意见——"太丑了、太 AI 了"、"Complete 标志我前面说删掉，现在还在"、"这个 findings 为什么还要一个框框起来"、"按钮为什么都挤在左边"——逐条对应如下：
+
+- **彻底移除状态标记**：删除 `statusMeta` / `CheckCircle2` / 状态胶囊组件；卡片不再有 "Research complete" / "Complete" 之类的完成态角标。理由是**派发完成本身不是信息**，真正有价值的是 findings。进行中（旋转图标 + 文案）与失败（红色文案）两种中间态仍保留，因为它们传达的是**当前需要用户知道的状态**。
+- **卡片形态从"渐变底 + 大圆角 + 完整边框"改为"左侧 2px 竖线 + 无填充"**：`margin: 18px 0`、`padding: 2px 0 2px 14px`、`borderLeft: 2px solid ${accent}38`。这让派发卡在长对话流中退为一条轻量的分节标记，而不是一个抢视线的卡片。
+- **Findings 展开区去框**：去掉白色内框与背景，仅保留 `borderTop: 1px solid rgba(15,26,20,0.08)` + `paddingTop: 12`，配 `maxHeight: 420` + `overflowY: auto`。
+- **操作区重排**：标题（含副标题）占左列 `flex: 1 1 240px`，操作区（Findings 折叠按钮 + View research process 跳转按钮）以 `marginLeft: 'auto'` 靠右对齐，`flexWrap: 'wrap'` 保证窄屏时按钮换行后仍右对齐而非挤在左下角。
+- **保留空表头清理**：`cleanFindings()` 中的 `EMPTY_TABLE_AFTER_HEADING_RE` 正则继续清理"标题后紧跟一个只有表头的空表"的产物。
+
+**三、双 subagent 组件对齐：共享卡片 + 同级 research banner**
+
+- `HtsDispatchCard.jsx` / `LiteratureDispatchCard.jsx` 均重写为 `AgentDispatchCard` 的薄封装，只传 accent / icon / title / subtitle / 各项 label，**两者结构完全一致**，从而同时满足用户的"HTS 与文献组件尽量保持一致协调"与"两者定位和业务逻辑相似"两条诉求。
+- **次级标签恢复为有水准的固定英文文案**：用户明确指出文献 Agent 原有的次级标签（`Search biomedical papers with AI-powered ranking`）比改后"变成中文的、写的内容毫无水平甚至还被截断"的版本更好。改法是**次级标签回到固定 i18n 文案**，agent 自撰的 rationale **降级为 findings 内容的一部分**（不再占据标签位），从根上消除截断与低质量文案问题。
+- **新建共享 `SubagentBanner.jsx`**：用户指出"HTS agent 界面也需要有它俩同级"的那个返回条。实现为**一行无框结构**——`Back to Main Agent` 文字按钮 | 1px 竖线 | `Dispatched research` 标签，底部一条 hairline。`BioAgentChat.jsx` 与 `HtsAgentChat.jsx` 共用同一组件，保证两个 subagent 的手递手体验完全一致；同时**删除了 `index.css` 中已成死代码的 `.subagent-banner` 液态玻璃样式块**（47 行）。
+- `HtsAgentChat.jsx` 新增 `sessionSpawnedFrom` state 与 `/api/agent/hts/sessions/{sid}` 的 `metadata.spawned_from` 拉取，使 HTS 侧也能判断"是否由 Design Agent 派发"从而渲染 banner；`DesignWizard.jsx` 的 `handleReturnToDesign` 改为接受来源 tab 参数，保证返回后 design tab 处于激活态。
+
+**四、HTS 页面细节简化（`Interface/src/components/HtsAgentChat.jsx`，+727 / −）**
+
+- **Assay 证据卡默认折叠**：`AssayEvidenceGroup` 的 `defaultOpen` 由 `index < 2`（前两张自动展开）改为 `false`，全部默认收起——实测首个 assay 卡的 `grid-template-rows` 计算值为 `0px`（完全折叠）。
+- **SectionRow 去冗余**：删除重复的 `PubChem AID ..., section=...` 长文本 span（来源信息已在上层给出）；`S{rank}` 由"白底紫字胶囊"改为灰色小字 `color: #a5a1b0`；section 类型标签去掉彩色胶囊改为 `color: #6f6a7d'` + 小圆点；assay 类型由彩色胶囊改为 `color: #8b8999'` 纯文字。
+- **空状态文案精简**：字号 `isFs ? 16 : 13.5`、`maxWidth: 400`；快捷问题按钮改为 `padding: 7px 12px` / `borderRadius: 16` / `fontSize: 11.5`。
+
+**五、从生成源头消除"直接回答 / 参考"冗余小标题（用户明确要求"不要打补丁式掩盖问题"）**
+
+根因不在前端，而在**提示词本身要求了这两个小标题**：
+
+- `ProteinHarness/agents/hts/CORE.md` 的 "Answer structure" 段原有两条硬要求——`Direct answer first`（要求以"直接回答"开头）与 `### 参考` / `### References` section（要求生成参考段）。改为：**"Start directly with the recommendation — never add a `直接回答` / `Direct answer` heading"** 与 **"Do not add a `参考` / `References` section. Citations stay inline"**；引用规范第 3 条同步改写。长度目标由 ≤900 words / ≤5000 chars 收紧为 **≤700 words / ≤4000 chars**。
+- `ProteinHarness/executors/pubchem_rag.py` 的合成指令拼接（约 213–219 行）同步改写：要求"直接以推荐开头、不要 `Direct answer`/`直接回答` 小标题、每条事实标 `[S{rank}]`、**不要 `References`/`参考` 段**（行内序号已足够，UI 本身也暴露了来源链接）、不要在正文里重复上方全文"。
+- **验证**：新建真实 HTS 会话查询 HTRF 试剂，回答以 `**推荐用 HTRF…**` 开头、1574 字符，**无 `直接回答`、无 `参考`/`References` 段**；UI 侧断言 `has 直接回答 heading: False`、`has references heading: False`。
+
+**六、文献 Agent 三类问题根因修复**
+
+- **重复总结**（`ProteinHarness/agent_loop.py`）：原逻辑用 `turn_text`（**跨轮累积**的叙述文本）作为最终 assistant 文本，导致刷新后整轮叙述被当作第二份"整合总结"重新冒出。改为取**最后一轮**的 `accumulated_text`（`final_round_text`），并保留 `turn_text` 作为空文本时的兜底。
+- **调研偏离主题**（`ProteinHarness/agents/literature/CORE.md` 新增 "Topic anchoring and search budget — hard rules" 硬规则段）：① 每次查询必须含至少一个**用户主题的精确核心实体**，不得漂移到邻近通路/泛化疾病词；② 首查全跑偏时**只允许一次**精化（加精确主题名词 + review/assay/design 词），不得持续轮换角度；③ 设计派发任务检索**上限 6 个 aspect**，达上限即基于现有证据写整合总结并如实说明覆盖边界；④ **每个任务只写一次整合总结**，后续轮次直接回答，不重放 aspect 计划或前序总结。
+- **"排序失败"误判**（`ProteinHarness/executors/pubmed.py`）：0 命中时的提示文案由"No papers passed the relevance threshold — N PubMed hits exist but none are on-topic enough to show"改为 **"Semantic reranker is working, but 0 of N PubMed hits passed the on-topic threshold. This is a relevance mismatch, not a ranking outage"**——把"排序器坏了"的错误归因改成"相关性不匹配"的正确归因，并给出明确的下一步动作。
+- **检索相关性**（`tools/pubmed_retrieval/pubmed_retrieval/retriever.py`）：原实现把核心关键词**拼接进语义查询串**（`f"{query} | Key terms: {extra}"`），污染了 FAISS 的检索空间。改为**关键词作为独立的 reranker 信号**（`rerank(query, docs, keyword_boost_terms=...)`，reranker 侧拼成 `Keywords: … | Description: …`），FAISS 查询文本保持原样。新增 `tools/pubmed_retrieval/test_keyword_boost_split.py`（37 行）锁定该行为；同时修复 `_resolve_local_model_path` 对**无 org 前缀**的 sentence-transformers 模型名（`paraphrase-multilingual-MiniLM-L12-v2`）缓存查找失败导致离线环境强制下载的问题。
+- **子 Agent 不再自动续跑**（`Backend/main.py` 新增 `_SUBAGENT_AGENT_CFG`）：HTS / 文献提示词不使用 Design Agent 的 `[[END_CHAT]]` 协议，缺失结束标记时自动续跑会额外耗费数轮慢速无工具 LLM 调用、让调研显得"卡住"。改为**仅 Design Agent 保留 auto_continue**。
+- `ProteinHarness/literature_completion.py`：`MAX_SPAWNED_CONTINUE_ATTEMPTS` 由 8 降至 **4**，收敛派生子会话的空转轮次。
+
+**七、两个真实场景在 Task History 可见（用户第一项要求的验收）**
+
+| 任务 ID | 场景 | 靶点 | pLDDT | ipAE | ligand scRMSD | motif RMSD | 序列分 | 状态 |
+|---|---|---|---|---|---|---|---|---|
+| `b148300c` | ligand_binder | 1VE7 / Proteina-Complexa | 70.740 | 0.4245 | **1.1223** | — | 0.7406 | COMPLETE / validation ok |
+| `07749807` | ame_scaffold | 1VE7 / AlphaProtein Novo | **86.840** | 0.2839 | 1.1201 | **1.3565** | 0.7116 | COMPLETE / validation ok |
+
+- 两者均以 **agent chat 发起**（非仅手动发起），1 designs / design，实测 Task History 首屏可见、状态 COMPLETE。
+- 验证截图确认 `Ligand Binder` 与 `AME Scaffold` 条目均在列表中，`/api/runs` 返回 141 条记录。
+
+**八、验证指标目录 YAML 结构缺陷修复（本轮复检时新发现）**
+
+- **现象**：`GET /api/validation/catalog` 返回的 `description` 字段形如 `{"en": "Parseability", "chains": null, "residues and ligand presence.": null, "zh": "结构可解析性、链、残基与配体存在性。"}`——**英文描述在第一个逗号处被截断**，后半句变成了值为 `null` 的垃圾键。
+- **根因**：`ProteinHarness/validation/metrics.yaml` 中 24 处 `description: {en: ..., zh: ...}` 使用 YAML **流映射**语法，但英文值内的逗号**未加引号**。YAML 流映射以逗号分隔键值对，未加引号的逗号被解析为键值分隔符，导致英文句子被拆成多个键。
+- **修复**：对这 24 处 `label` / `description` 的英文值统一加双引号。修复后目录解析结果经脚本逐条校验：8 个维度 / 12 个指标 / 4 档预设，**全部 24 条本地化字段均为只含 `{en, zh}` 的干净双语言字典，无多余键、无缺失语言**。
+- **回归防护**：在 `ProteinHarness/test_validation_plan.py` 新增 `test_catalog_localized_fields_are_clean_two_language_dicts`，对 `dimensions` / `presets` / `metrics` 三个 section 的所有 `label` / `description` 断言"必须是 dict、键集 ⊆ {en, zh}、两种语言均非空"。
+- **UI 端到端复验**：走完整向导流程（选 Protein Binder → 上传 `4hsa.pdb` → 选模型 → 展开 VALIDATION PIPELINE 折叠面板），实测 6 条指标描述（`PDB parse, protein chains/residues and ligand inventory.`、`Refolded ipTM/ipAE/ipSAE/pLDDT and complex confidence.`、`Interface recapitulation against the generated reference complex.`、`InterfaceAnalyzer dG_separated, complex energy and buried SASA.`、`GPU RosettaGenFF interface hbond/electrostatics on generated complexes.`、`ProteinMPNN redesign + ESMFold2 refold scRMSD.`）**全部完整渲染**，且页面中**不含任何 `xxx: null` 垃圾键文本**。
+
+**九、复检发现上一轮前端改动被回退，本轮予以恢复**
+
+在重新执行上一轮的 Playwright 验收脚本时，发现 `has Complete: True`——上一轮的卡片重构**在磁盘上被回退到了中间版本**（状态胶囊与中文 rationale 回归），且 `Backend/static` 下的 bundle hash 已与源码脱节（`index-DBzhtGnI.js` → `index-CpDu-ola.js`）。逐项核对后确认**后端提示词与逻辑层改动全部存活**（`_dedupe_literature_summary_bubbles`、`_clip_markdown_summary` 12000 字符上限、`self_ligand_scRMSD` 回退、`MAX_SPAWNED_CONTINUE_ATTEMPTS=4`、`agent_loop` 末轮文本、`literature/CORE.md` 主题锚定硬规则、pubmed 排序失败文案），**仅前端 3 个文件 + 1 处 CSS 被回退**。本轮按上一轮既定设计完整重写并重新部署：`AgentDispatchCard.jsx`（无状态标记 / 无 Findings 外框 / 操作区右对齐）、`HtsDispatchCard.jsx` 与 `LiteratureDispatchCard.jsx`（薄封装 + 固定英文次级标签）、`SubagentBanner.jsx`（无框 + `Dispatched research` 标签）、`BioAgentChat.jsx` / `HtsAgentChat.jsx`（banner 接入）、`LanguageContext.jsx`（新增 `subagent_research_thread` 中英文案）、`index.css`（删除已成死代码的 `.subagent-banner` 液态玻璃块 47 行）。
+
+### 结果与产出
+
+- **定位升级完成**：HTS Agent 全站改称 Experiment Agent（后端身份 2 处 + 提示词标题与正文 + 派发工具 yaml + Design Agent 提示词 + 前端 8 个 i18n key 中英各一份），HTS 降为副标题层描述 `HTS assay methods · protocols · reagents`。
+- **Dispatch 卡片重做**：无状态标记、无 Findings 外框、左侧竖线形态、操作区右对齐；两个 subagent 共用同一卡片组件与同一 banner 组件，结构完全一致。实测：卡片宽 1080px 时 Findings 按钮 x 偏移 **850px**（右对齐）；600px 窄屏下卡片高 70px，标题与副标题完整、按钮换行后仍右对齐。
+- **Findings 展开区样式实测**：`backgroundColor: rgba(0, 0, 0, 0)`（无填充）、`borderTop: 1px solid rgba(15, 26, 20, 0.08)`、`padding: 12px 0px 0px`——**白框已彻底去除**。
+- **双 banner 同级验证**：HTS 与文献页均实测 `Back to Main Agent` 可见、`Dispatched research` 可见、Agent 标题可见；点击返回后 design tab 背景 `rgb(255, 255, 255)`（激活态）。截图确认两个页面 banner 视觉完全一致。
+- **Assay 默认折叠**：首个 assay 卡 `grid-template-rows = 0px`（完全折叠）。
+- **冗余小标题从源头消除**：新建 HTS 会话实测 `has 直接回答: False`、`has 参考 heading: False`、`has References heading: False`。
+- **文献 Agent 三问题闭环**：新会话 `bc270ca8-eab` 仅 3 个 assistant bubble、**无重复总结**、**无"排序失败"表述**、检索围绕碱基编辑递送主题；旧会话 `592fc814-f6f` 读 UI 后 assistant 气泡 11 → 10。
+- **验证目录修复**：24 条本地化字段全部修正 + 新增 1 个回归测试；API 与 UI 双向复验通过，英文描述不再被截断。
+- **真实场景可见**：Ligand Binder `b148300c`（ligand scRMSD 1.1223）与 AME Scaffold `07749807`（pLDDT 86.840 / motif RMSD 1.3565）均 COMPLETE + validation ok，Task History 首屏可见。
+- **测试**：后端 `pytest ProteinHarness -q` → **302 passed**（新增 1 例回归测试）；前端 `npm run test:unit` → **61 / 61 全通过**（5 suite，82 ms）。
+- **部署**：新构建产物 `assets/index-Bh75wNTb.js`（1,973,644 B）+ `assets/index-BjSkytbs.css` 已同步至 `Backend/static`，`index.html` 引用 hash 与磁盘一致，旧 bundle 已清理（`grep -c "Research complete"` → **0**）。后端进程 PID 3647473（`uvicorn main:app --host 127.0.0.1 --port 8081`）运行中，恢复 168 design / 61 bio / 17 hts 会话；`/api/agent/manifest` 200、`http://localhost/app` 200。
+- **本轮改动量**：`Interface/` 18 文件 +1324 / −657、`Backend/main.py` +854、`src/proteinfoundation/` 6 文件（链识别修复）、`tools/pubmed_retrieval/` 重排相关 3 文件。
+
+### 遇到的问题及解决
+
+- **"太丑了、太 AI 了 / Complete 标志我前面说删掉，现在还在"（用户第三次反馈）**：上一轮已按要求删过状态标记，但**本轮复检时发现磁盘上的代码被回退到中间版本**，状态胶囊与中文 rationale 一并回归。逐文件比对确认只有前端 3 文件 + 1 处 CSS 丢失（后端全部存活），按既定设计完整重写并重新部署。**教训**：跨轮次改动必须有"磁盘状态 vs 设计意图"的显式核对，不能只依赖上一轮的自述结论。
+- **"这些内容写的毫无水平甚至还都被截断显示了"（用户对中文次级标签的批评）**：根因是把 agent 自撰的 rationale 当作次级标签使用——它长度不可控、会被截断、语言随生成结果漂移。改法不是"把文案写好"，而是**改变信息架构**：次级标签回到固定 i18n 文案（英文、有水准、长度可控），agent 自撰内容归位到 findings。
+- **"这个 findings 为什么还要一个框框起来"**：派发卡本身的框 + Findings 内框形成**双重框套**。去掉内框后由卡片左侧竖线承担分节语义，层级更清晰。
+- **"h3 不太理解，都已经查询出了这么多信息了，还叫直接回答"**：初判为前端渲染问题，实际根因是**提示词硬性要求生成 `Direct answer` 与 `### 参考` 两个小标题**。按用户"不要打补丁式掩盖问题"的要求，改在 `hts/CORE.md` + `pubchem_rag.py` 两个生成源头，前端未做任何隐藏逻辑（用户明确禁止前端硬编码"不显示"脏逻辑，并表示脏会话自行删除）。
+- **验证指标目录英文描述被截断（`"Parseability", "chains": null, ...`）**：YAML 流映射中未加引号的逗号被当作键值分隔符。修复为给英文值加引号；并补回归测试防止复发。**教训**：手写 YAML 的内联字典含标点时必须加引号，这类缺陷在解析期不报错、只在读出来时才发现。
+- **后端重启失败 `ImportError: undefined symbol: sqlite3_deserialize`**：根因是 TRAE 自带 `LD_LIBRARY_PATH` 中的 `modules/ai-agent/lib/nss/libsqlite3.so.0` **遮蔽了系统 sqlite3**，且其缺少 `sqlite3_deserialize` 符号。解决：用 `env LD_LIBRARY_PATH=/usr/local/cuda/lib64` 启动，只保留 CUDA 路径。
+- **后端进程随父 shell 退出而终止**：首次用 `nohup ... &` 启动，`Shell` 工具调用结束后进程被回收（`manifest` 返回 000）。解决：改用 `setsid` + `< /dev/null` + `disown` 完全脱离会话，确认 PID 稳定存活后接口恢复 200。
+- **`pytest` 5 例失败（`proteinfoundation` 导入失败）**：并非代码缺陷，而是 `src/` 未在 `PYTHONPATH` 上导致 `proteinfoundation` 包不可导入。解决：统一以 `PYTHONPATH=src` 运行 → **302 passed**。
+- **Playwright 断言误报（`Lit banner label: False` / `HTS header: False`）**：定位器 `.first` 命中的是**隐藏的另一个 tab 实例**中的同名元素。解决：改为遍历全部匹配项逐个 `is_visible()` 后再判定。**教训**：SPA 多 tab 场景下断言必须显式过滤可见性，不能用 `.first`。
+- **旧验收脚本选择器过期（`.hts-assay-card`）**：组件实际类名为 `.hts-assay-row`，导致脚本超时。修正脚本后恢复验证。
+- **向导流程自动化卡在"上传靶点"步骤**：step1 的合法推进依赖 `customTargetInfo`，而该字段只能由**真实上传 PDB** 触发；`Continue` 按钮在前 2 步为 disabled。解决：改用 `input[type="file"]` 的第 2 个输入（第一个是 landing 页的快捷入口）配合 `4hsa.pdb` 实际上传，走通完整流程。
+
+### 下一步计划
+
+- **提交入库（当前最紧要）**：ProteinCraft-Agents 工作区仍有大量**未提交**的已跟踪修改与未跟踪新文件（前端 18 文件改动 + `AgentDispatchCard.jsx` / `AgentSwitcher.jsx` / `SubagentBanner.jsx` / `ValidationPlanEditor.jsx` / `HtsDispatchCard.jsx` 等新组件，`ProteinHarness/validation/`、`ProteinHarness/hts_mvp/` 新模块，`Backend/main.py` +854）。本轮新产生的改动同样尚未入库。
+- **清理临时产物**：根目录 `esm` / `esm_1` / `esm_2` / `esm_3`（各 9–17 字节散落文件）与 `runtime/model_runs/mr_b4a46c3125/` 处于未跟踪状态，需删除或补 `.gitignore`。
+- **i18n 死键清理**：`LanguageContext.jsx` 中 `hts_dispatch_completed` / `hts_dispatch_dismissed` / `literature_dispatch_completed` / `literature_dispatch_dismissed` / `hts_dispatch_rationale` / `literature_dispatch_rationale` / `hts_kb_stats` 等 key 已无组件引用（grep 确认），可择机清理。
+- **部署流程固化**：前端构建 → 同步 `Backend/static` 写进 Makefile/CI，并加"静态产物 hash 与 `index.html` 引用一致性"检查，避免本轮出现的"bundle 与源码脱节"。
+- **脏会话清理**：历史会话中仍带 `直接回答` / `参考` 小标题的记录会继续显示在旧会话里（用户已表示自行删除）；新会话已从源头消除。
+- **沿用上期未完项**：稀疏 motif atom spec 仍可能复现 motif 校验失败（建议加启动期校验或自动补原子）；AP Novo 生成结构不含配体 → ligand RMSD 为 inf，需在模型卡显式标注；AP Novo 评估耗时约 20 分钟/次，smoke test 应缩短；5SDV 旧任务缺 `sequence_score` 需重跑补齐；链识别逻辑（`detect_binder_chain_id` / `detect_ligand_chain_id`）缺专门单元测试，建议补含配体链、多链、refold 重标记的夹具；`Backend/main.py` 残留模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环；跨 Agent 共享 rule 的方案落地（待决策）；Landing 开场动画在真实 GPU 下复测帧率与可访问性收尾
+
