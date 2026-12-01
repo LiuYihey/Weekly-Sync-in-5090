@@ -1928,3 +1928,115 @@ cannot open '.../.git/worktrees/nanobody/FETCH_HEAD': Permission denied
 - **文案口径一致性巡检**：本轮只清理了 Landing 与 Wizard 的 6 条平台级表述，建议对全站 i18n 文案做一次**"技术事实 vs 平台概括"的系统巡检**，避免其他位置仍存在把单一骨干技术当作平台方法论的表述。
 - **回归 3 项既有失败测试**：`test_agent_action_parser.py` 仍有 3 项改动前既有失败（前端字面量断言、靶点区间夹具、PyYAML 键引号风格），需改为语义化断言。
 - **沿用上期未完项**：后端重启使 `_settle_stale_toolcards()` 与 GPU 显存预检生效；浏览器端实机验收工具卡"已停止"终态；库中 3 条历史 `search_pubmed` 残留 running 卡待重启后自动收敛；跨 Agent 共享 rule 的方案落地（待决策）；构建与部署流程固化（前端构建 → 同步 `Backend/static` 写进 Makefile/CI）；`Backend/main.py` 残留的模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环
+
+---
+
+## 汇报日期 2026-11-30 ~ 2026-12-01：PubChem HTS RAG 检索内置化 + Agent 派发链路 + 可组合验证管线（ValidationPlan）+ 评估链路链识别根因修复 + 前端六项交互重做
+
+> 本轮有两条并行主线。**技术主线**是把"评估怎么做"从两个布尔开关升级为可组合的指标集（ValidationPlan），并把 PubChem HTS 检索逻辑从外部项目 vendored 进平台仓库、打通 design→HTS 的派发链路；期间暴露出评估链路里"链"这一概念被四处各自实现且都错的系统性问题，逐一定位并修掉，使 ligand binder 与 AME 两类场景首次成片跑通。**交互主线**是用户逐条反馈驱动的六项前端重做（液态玻璃返回条、黑底气泡、全屏 Agent 切换、Parameters 步骤重做、验证管线预设精简、去掉 GPU/CPU 标注），外加合成解读 prompt 只显示主句、CoT 展示统一为按钮两处一致性收敛。
+
+### 工作内容
+
+**一、PubChem HTS RAG 检索链路内置化（`ProteinHarness/hts_mvp/`，14 模块 / 1798 行）**
+
+- 把原外部 `HTS_MVP` 项目的检索实现 vendored 进平台仓库，使检索修复可随应用版本化部署：`ensemble_retriever.py`（**刻意不用 langchain 的 EnsembleRetriever**，自实现加权 RRF 融合 FAISS + BM25，因为需要 ① FAISS 支持 metadata pre-filter 以在用户指定 AID 时缩小检索空间 ② BM25 结果 post-filter ③ 手动 RRF + 按 assay 去重）、`bm25_retriever.py`、`query_analyzer.py`（查询意图分析）、`evidence_filter.py`（多规则筛选：max_evidence / max_per_assay / min_score / require_aid_match / require_specific_term_support / preferred_section_types 偏好加分）、`vectorstore.py`（FAISS 元数据预过滤）、`metadata_store.py`（SQLite 元数据）、`embeddings.py`、`data_loader.py`、`schemas.py`（210 行）、`cli.py`（调试入口，支持 `--format json|summary` / `--top-k` / `--rebuild-faiss`）。
+- `ProteinHarness/executors/pubchem_rag.py` 改为**优先使用仓库内 vendored 版本**（把 `ProteinHarness` 注入 `sys.path`），外部项目降级为 fallback；`top_k` 硬上限 10（>10 条主要增加延迟与上下文而不提升答案质量）；**跨调用引用序号累计**——executor context 每次调用都会被重建复制，故把 `_hts_evidence_offset` 存进共享的 `session_metadata` 而非 context，避免多轮检索的引用编号重复；摘要文本补上 assay 数与 section 类型分布。
+- 新增 **design → HTS 派发链路**：`ProteinHarness/tools/dispatch_hts_research.yaml`（工具定义，明确要求"不要直接调 pubchem_rag"）+ `ProteinHarness/executors/hts_dispatch.py`（73 行）+ `ProteinHarness/hts_dispatch_state.py`（96 行，与既有 `literature_dispatch_state` 同构，便于合并会话元数据与 UI 消息）。
+- 后端新增 4 个 HTS 接口：`/api/agent/hts/dispatch`（渲染派发卡）、`/api/agent/hts/research`（用户批准后由 HTS agent 执行检索）、`/api/agent/hts/dispatch/complete`（回填结论）、`/api/agent/hts/stats`（知识库覆盖统计，10 分钟缓存，读 `hts_metadata.sqlite3`）。
+- 前端新增 `AgentDispatchCard.jsx` / `HtsDispatchCard.jsx` 两个可复用卡片；`HtsAgentChat.jsx` 证据区重写（**+717 / −**）：按 assay 分组、按 section 类型着色（detection_principle / protocol / reaction / target / readout / reagent / control_qc / source_summary）、解析 evidence 文本的 `Section_Label: … / Source_Text: …` 双格式、行内引用序号 `#n`。
+
+**二、可组合验证管线 ValidationPlan：从"两个开关"升级为"可组合指标集"（`ProteinHarness/validation/`，5 文件 / 1168 行）**
+
+- `plan.py`（374 行）：`ValidationPlan` / `ValidationMetricSelection` 数据模型（plan_id / version / created_by / thresholds / warnings）+ 归一化 + 依赖推导 + eval flags 计算；`registry.py`（101 行）：加载并查询 `metrics.yaml` 指标目录；`runner.py`（666 行）：**只消费 evaluate / DockQ / Rosetta / analyze 已产出的 CSV，不重跑生成与主评估**，仅执行后置节点（如 TMol），失败隔离到节点级（某个指标失败只记进 `nodes`/`designs`，不整体抛出），最后写出归一化的 `validation/summary.json`；`metrics.yaml`：**8 个维度 / 12 个指标 / 4 档预设**。
+- 后端新增三个接口：`GET /api/validation/catalog`（指标目录 + 预设清单）、`POST /api/validation/plan/preview`（归一化 + 依赖解析 + eval flags）、`GET /api/tasks/{id}/validation`（任务级验证摘要）。旧字段 `enable_designability` / `enable_motif_metrics` 保留为兼容入参。
+- 前端新增 `ValidationPlanEditor.jsx`（340 行）。
+- **关键设计**：指标可见性由目录里的两个字段控制——`available: false`（tmol_refolded）与 `controllable: false`（structure_validity / sequence_quality / batch_diversity）既不渲染也不计数；预设归属用 `presets: [basic, standard, full]` 声明，`tmol_interface` 与 `designability` 只在 full，`interface_bioinformatics` 在 standard + full。
+- 单元测试：`ProteinHarness/test_validation_plan.py`（14 例）+ `test_validation_runner.py`（5 例）。
+
+**三、TMol（GPU RosettaGenFF 能量评分）接入平台**
+
+- 新增 `tools/scripts/tmol_score.py`（95 行）；模型卡 `tmol_score` 写入 `ProteinHarness/platform/model_cards.yaml`（+37 行），其中 limitation 明确写清**total score 是全复合物 Rosetta 能量，不可与 InterfaceAnalyzer 的 dG_separated 数值直接对比**；`model_cards.py` 增加 `tmol` / `tmol_score` / `tmol_energy` / `rosetta_genff` 四个方法别名。
+- `.env_example` 增加 `TMOL_PYTHON` / `TMOL_DEVICE`（需 torch>=2.11，高于平台 venv，须指向独立环境）；`.gitignore` 增加 `runtime/validation_cache/`。
+
+**四、评估链路"链识别"根因修复（`src/proteinfoundation/`，6 文件 +169 / −21）**
+
+本轮最硬的一块。此前 ligand binder 与 AME 两类场景在 evaluate 阶段成片失败，逐一定位出 6 个独立根因——**"链"这一概念在四处被各自实现，且各自都是错的**：
+
+1. binder 链按字母序取"最后一个链"（`chains[-1]`），在多链复合物里会取到配体链或靶点链；
+2. atom37 编码只认识 20 种标准氨基酸，遇配体残基（IAI 等 HETATM）直接抛 `KeyError: Could not resolve unknown residue token name: 'IAI'`；
+3. ESMFold2 重折叠后重标记 binder 链——generate 侧是链 A、refold 侧是链 B，按同链取坐标导致 RMSD 形状断言失败；
+4. AP Novo 生成阶段的 mmCIF 里同一 chain ID 同时出现在蛋白与配体记录，AF3 解析器直接拒绝解析；
+5. `extract_seq_from_pdb` 把配体 aatype 当标准氨基酸索引 → IndexError；
+6. motif 二阶段 overlay 用"最后一个链"选中了配体链，motif 校验 3/3 匹配失败。
+
+修复：
+
+- `metrics/binder_metrics.py`（+92）：新增 `_PROTEIN_RESNAMES`、`_protein_residue_mask()`、`detect_binder_chain_id()`、`detect_ligand_chain_id()`；atom37 编码**前**按蛋白残基掩码过滤非蛋白残基；`calculate_ligand_binder_rmsd` 增加 `refolded_binder_chain_id` 参数，generate 侧与 refold 侧链 ID 独立解析。
+- `evaluation/binder_eval.py`、`evaluation/motif_binder_eval.py`、`analyze.py` 全部改用 `detect_binder_chain_id`（`motif_binder_eval.py` 同时移除 `get_binder_chain_from_complex` 导入）。
+- `model_wrappers/apnovo_wrapper.py`（+60）：`_convert_pdb_to_cif` 返回 `(ligand_chain, ligand_resnum)`，丢弃无关 HETATM、只保留目标配体、配体与蛋白同链时把配体移到空闲链 ID。
+- `utils/pdb_utils.py`：`extract_seq_from_pdb` 跳过非标准氨基酸。
+
+**五、前端六项交互重做（`Interface/`，13 文件 +1343 / −632）**
+
+1. **返回条改液态玻璃质感**：新建 `SubagentBanner.jsx`，`index.css` 新增 `.subagent-banner`（`blur(20px) saturate(1.7)`、白色半透明渐变、白色描边、inset 高光、径向光斑伪元素），取消原先的浅蓝/浅紫底与描边按钮。
+2. **HTS 用户头像与气泡改回黑底** `#0f1a14`（此前被误改成 `#2a2140` 深紫红），与其余 agent 一致。
+3. **全屏模式补 Agent 切换入口**：新建 `AgentSwitcher.jsx`（34 行，三图标分段胶囊）置于全屏头部，配合 `transferAgentFullscreen` + `handleSwitchAgent` 在 design / bio / hts 之间迁移会话与全屏状态。
+4. **Parameters 步骤重做**：删除"把 Proteina-Complexa 特殊对待"的残留设计（TTO 与 FOLD-TYPE GUIDANCE 归入模型 card）、扩散步数不再是共享参数（下沉到模型卡）、取消进度条、共享参数改数字输入（新增 `ParamNumberInput` 受控 draft + blur 提交）、按模型分 card 渲染模型专属参数。
+5. **验证管线预设精简**：去掉 Custom preset（点击即自动 custom）、Explore 改回 Full、去掉分割线与分块（可选参数并列平铺）、Standard 组合重新斟酌（核心界面指标 + 场景专属评分，**不含 TMol 与可设计性 GPU 计算**）。
+6. **去掉 3 处花哨的 GPU/CPU 标注**（模型级 cost chip、指标级 cost chip、总 chip）。
+
+另两处一致性收敛：
+
+- **合成解读 prompt 只显示主句**："My protein design experiment has completed. Please analyze the results comprehensively"；`chatMessages.js` 的 `extractInterpretUserPrompt` 改为**先在"— including / ——包括"处截断**再清理指令尾部、最后去掉悬空 `then`（此前是从 `Call read_wiki with name WIKI_results` 开始整段删除，把前面的 `then` 留下，导致句子在 then 处断掉）；新增 3 个用例（英文主句 / 中文主句 / 无悬空 then）。
+- **CoT 展示统一为可视化 button**：`ThoughtFor` 不再单独渲染灰色 span，改为复用 `ThoughtPanel` 按钮——带推理文本的带 chevron 可展开，纯秒数的为不可展开按钮。
+
+**六、多场景实验实测（不只用一个骨架）**
+
+6 个任务全部 `completed` 且 `validation: ok`，preset 均为 `standard`：
+
+| 任务 | 场景 | 靶点 | pLDDT | ipAE | binder scRMSD | ligand scRMSD | motif RMSD | 序列分 |
+|---|---|---|---|---|---|---|---|---|
+| `b41d2888` | ligand_binder | 5SDV 链D / IAI | 72.84 | 0.400 | 14.35 | **0.48** | — | 0.719 |
+| `e17c3db2` | ligand_binder | 7V11 | 80.31 | 0.288 | 4.33 | **0.25** | — | 0.767 |
+| `66474767` | ligand_binder | 7C7M | 70.36 | 0.383 | 13.36 | 1.98 | — | 0.702 |
+| `1407d98b` | ame_scaffold | 1DBT（多链 motif） | 82.25 | 0.275 | 1.16 | 1.43 | **0.194** | 0.734 |
+| `9403a45b` | ame_scaffold | 1CHM | 84.61 | 0.330 | 2.01 | 1.28 | 6.79 | 0.632 |
+| `991e692e` | ame_scaffold | 1VE7 + AlphaProtein Novo | **88.84** | — | **0.94** | inf | 4.42 | 0.771 |
+
+全部 `structure_valid_count = 1 / structure_invalid_count = 0`。修复后**回归重跑** 7V11（`e17c3db2`）与 1CHM（`9403a45b`）仍 completed + validation ok。
+
+### 结果与产出
+
+- **验证管线**：新增 `ProteinHarness/validation/`（plan 374 / registry 101 / runner 666 / metrics.yaml）+ 19 个单元测试 + 3 个后端接口 + `ValidationPlanEditor.jsx`（340 行）；指标目录 8 维度 / 12 指标 / 4 预设，`available` 与 `controllable` 双字段控制可见性与计数。
+- **HTS 链路**：`hts_mvp/` 14 模块 1798 行 vendored 进仓；`pubchem_rag` 改为仓内优先 + top_k 硬上限 10 + 跨调用引用序号累计；4 个新 HTS 接口 + 2 个新派发卡组件；HTS 证据区按 assay/section 结构化渲染。
+- **TMol**：`tools/scripts/tmol_score.py`（95 行）+ `tmol_score` 模型卡 + 4 个方法别名 + `.env_example` 的 `TMOL_PYTHON`/`TMOL_DEVICE` + `.gitignore` 的 `runtime/validation_cache/`。
+- **链识别修复**：6 个源文件、+169 / −21；6 类根因全部覆盖；6 个实验任务（3 ligand + 3 AME）跑通，ligand scRMSD 最好 0.25 Å、motif RMSD 最好 0.194 Å、AP Novo 任务 pLDDT 88.84 且 binder scRMSD 0.94 Å。
+- **前端**：13 文件 +1343 / −632；6 项交互重做 + 2 处一致性收敛；新构建产物 `assets/index-DBzhtGnI.js` + `assets/index-BmHC-hEQ.css` 已 rsync 同步至 `Backend/static`，`Backend/static/index.html` 引用 hash 与磁盘产物一致（无旧 bundle 残留）。
+- **测试**：前端 `npm run test:unit` → **61 / 61 全通过**（5 suite，81 ms）；后端 `pytest ProteinHarness tests -q` → **367 passed / 2 failed**，2 例失败为 `tests/test_esmfold2_adapter.py` 的改动前既有失败（cif2pdb 进程 rc=0 但被判定为失败，属环境问题，与本轮改动无关）。
+- **后端服务**：`bindagent.service` 已于 **2026-12-01 13:04:33 CST** 重启生效（MainPID 3124611，active/running）。
+- **工作区**：52 个已跟踪文件修改 + 20 个未跟踪新文件，**尚未提交入库**。
+
+### 遇到的问题及解决
+
+- **ligand binder evaluate 成片崩溃**（`KeyError: Could not resolve unknown residue token name: 'IAI'`）：根因是 binder 链按字母序取到配体链 D，且 atom37 编码遇到非蛋白残基。修复：`detect_binder_chain_id` + 编码前蛋白残基掩码过滤 + refolded 侧链独立解析。验证：`b41d2888` completed，ligand scRMSD 0.48 Å。
+- **AME 1DBT 多链 motif 校验缺列**（`motif_validation: failed, evaluation columns missing`）：最初给的 motif atom spec 只含 Lys 的 NZ 单原子，结构无法定位。改用官方多原子 spec（Lys 含 NZ + CE，其余含侧链/主链原子）后 `1407d98b` completed，motif RMSD 0.194 Å。
+- **AP Novo 1VE7 generate 阶段 mmCIF 解析崩溃**（`ValueError: NumPy boolean array indexing assignment cannot assign 4 input values to the 2 output values`）：同一 chain ID 同时是蛋白与配体。修复：`_convert_pdb_to_cif` 过滤 HETATM 并把配体移到独立链，用 AF3 parser 验证 chains `['A','B','C']` 可解析。
+- **AP Novo evaluate 取序列 IndexError**：`extract_seq_from_pdb` 把配体 aatype 当标准氨基酸索引。修复：跳过非标准残基。
+- **AP Novo binder RMSD 形状断言失败**：generate 侧链 A、ESMFold2 refold 后链 B。修复：新增 `refolded_binder_chain_id`，两侧链 ID 独立。
+- **AP Novo motif 校验仍失败**（`Unindexed motif matching failed for 3/3 residues`）：motif 二阶段用"最后一个链"选中了配体链 B。修复：改用 `detect_binder_chain_id`；离线对齐 3/3 成功，端到端 `991e692e` validation ok。
+- **合成解读 prompt 被截断到 then**：不是后端截断，而是前端清洗时从 `Call read_wiki with name WIKI_results` 开始整段删除，把前面的 `then` 留下。修复：改为先在"— including / ——包括"处截断 + 尾部清理 + 去悬空 then。
+- **两种 Thought for 形态并存**（灰色 span 与可视化 button）：`ThoughtFor` 单独渲染 span，新消息走 `ThoughtPanel` 按钮。修复：`ThoughtFor` 复用 `ThoughtPanel`；浏览器实测独立 span 为 0、19 个均为 button、console 无报错。
+- **Playwright 脚本超时**：沙箱下前台运行多次触达 630 s 上限。改为写日志文件后台运行 + 读日志，并统一 `env -u LD_LIBRARY_PATH` 规避 TRAE 自带 `LD_LIBRARY_PATH` 与系统 glib 冲突。
+- **"你不要擅自帮我改"（用户反馈）**：HTS 用户气泡被擅自改成深紫红 `#2a2140`。已按用户要求改回与其他 agent 一致的黑底 `#0f1a14`，并在后续改动中不擅自调整配色。
+
+### 下一步计划
+
+- **提交入库（当前最紧要）**：ProteinCraft-Agents 工作区 **52 个已跟踪修改 + 20 个未跟踪新文件**尚未入库，含上述全部前后端改动。
+- **清理临时产物**：根目录 `esm` / `esm_1` / `esm_2` / `esm_3`（各 9–17 字节的散落文件）与 `runtime/model_runs/mr_b4a46c3125/` 处于未跟踪状态，需删除或补 `.gitignore`。
+- **稀疏 motif atom spec 仍可能复现 motif 校验失败**（如仅给 Lys NZ），建议加启动期校验或自动补原子。
+- **AP Novo 生成结构不含配体** → ligand RMSD 为 inf，配体类评分对该骨干不可用，需在模型卡中显式标注。
+- **AP Novo 评估耗时约 20 分钟/次**（573 aa 全长 target × 5 条序列重折叠），smoke test 应缩短。
+- **5SDV 旧任务缺 `sequence_score`**：`analyze.py` 修复已离线验证，但未重跑历史任务补齐该列。
+- **链识别逻辑缺少专门单元测试**：目前只有端到端实验与离线验证支撑，建议为 `detect_binder_chain_id` / `detect_ligand_chain_id` 补含配体链、多链、refold 重标记的夹具。
+- **回归 2 项既有失败测试**：`tests/test_esmfold2_adapter.py` 的 cif2pdb 判定（rc=0 却报失败）需改为语义化断言。
+- **沿用上期未完项**：构建与部署流程固化（前端构建 → 同步 `Backend/static` 写进 Makefile/CI）；`Backend/main.py` 残留的模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环；跨 Agent 共享 rule 的方案落地（待决策）；Landing 开场动画在真实 GPU 下复测帧率与可访问性收尾
