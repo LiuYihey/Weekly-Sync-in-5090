@@ -4,6 +4,7 @@
 
 | 日期 | 主题 |
 |---|---|
+| 2026-12-04 ~ 12-06 | RF3 验证链路与 Standard/Full preset + BindCraft2 与靶点范围系列故障根治 + Reports 文件列表和记忆卡片 UI 修复 |
 | 2026-11-11 | 序列自然性评分全链路接入 + Chat History 悬停全名与铅笔重命名 |
 | 2026-10-31 ~ 11-11 | **两周工作总览（按主线重新编排）** |
 | 2026-11-03（续） | 记忆链路语义重构 + Meta Tool 迁移 |
@@ -2244,4 +2245,71 @@ cannot open '.../.git/worktrees/nanobody/FETCH_HEAD': Permission denied
 - **`.trae/rules/` 分发问题**：`.trae/` 在 `.gitignore` 中，纪律文件只在本机生效；若需团队共享，应迁到仓库内可分发路径（如 `docs/` 或 `AGENTS.md` 引用）。
 - **记忆库版本治理**：`user_memory.db` 现有 354+ 版本历史（含大量 setup 产生的空版本），可考虑对 `source_task_id` 为 setup / None 的版本做归档压缩，避免噪声干扰 diff 核对。
 - **沿用上期未完项**：稀疏 motif atom spec 仍可能复现 motif 校验失败（建议加启动期校验或自动补原子）；AP Novo 生成结构不含配体 → ligand RMSD 为 inf/None，需在模型卡显式标注；AP Novo 单次评估约 20 分钟/次，smoke test 应缩短；5SDV 旧任务缺 `sequence_score` 需重跑补齐；链识别逻辑（`detect_binder_chain_id` / `detect_ligand_chain_id`）缺专门单元测试，建议补含配体链、多链、refold 重标记的夹具；`Backend/main.py` 残留模型兜底 `or "proteina"` 改用 `_catalog_default_model_id()`；dG 口径闭环；跨 Agent 共享 rule 的方案落地（待决策）；Landing 开场动画在真实 GPU 下复测帧率与可访问性收尾
+
+---
+
+## 汇报日期 2026-12-04 ~ 2026-12-06：RF3 验证链路与 preset 打通 + BindCraft2/靶点范围系列故障根治 + 报告文件列表与记忆卡片 UI 修复
+
+### 工作内容
+
+#### 一、打通 RF3 完整使用链路，validation panel 支持 Standard / Full preset
+
+- 梳理并修复配体场景的重折叠方法选择：新增 `select_refold_method(scene, plan)`，`ligand_binder` 在启用 ligand pose 指标时自动选择 `rf3_latest`，`ame_scaffold` 按 Full preset 启用 RF3；其余场景保持 ESMFold2，避免 Standard 评估被 RF3 拖慢。
+- 验证指标目录支持「按场景配置 preset」：`metrics.yaml` 的 `presets` 由单一列表扩展为 list 或 `scene → list` 映射；`registry.py` 新增 `presets_for_scene()`，保证 catalog、manual configuration、预览与实际执行使用同一份过滤结果。
+- AME wrapper 评估改用专用 `configs/evaluate_ame_from_pdb_dir.yaml` 与 `protein_type=motif_binder`，并补 `++ignore_generated_pdb_suffix=_binder.pdb`；普通 binder 继续使用 `evaluate_from_pdb_dir.yaml`。`command_runner.py` 新增 `wrapper_eval_config(scene)`，Backend 的 evaluate / analyze 共用同一配置。
+- 补充 AME preset、ligand pose 的 RF3 选择、catalog/manual 预览和 wrapper eval 参数测试。真实 AME RF3 重评估产出有效 `self_ligand_scRMSD=3.6152`、`self_ligand_scRMSD_aligned_ca=5.5242`，`ligand_pose` 节点在 validation runner 中完成。
+
+#### 二、修复 Backend 既有测试失败并清理无用开发产物
+
+- 修复 4 个既有失败：前端 motion 组件名称断言、session target 链长度改为从真实 PDB 动态推导、rfdiffusion3 YAML 改为解析后逐字段断言、组合解读 mock 补齐返回值；同时隔离 `test_user_memory_structure.py` 的临时 SQLite，避免全量测试污染 live memory DB。
+- 删除仓库根目录无代码引用的 `esm`、`esm_1`、`esm_2`、`esm_3` 测试残留文件。
+- 测试环境统一使用 `LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu`，规避 TRAE 自带 libsqlite3 缺少 `sqlite3_deserialize` 符号导致的导入失败。
+
+#### 三、定位并修复 BindCraft2 JAX 注意力后端崩溃
+
+- 针对 `INVALID_ARGUMENT: Reshape input and output shapes must be the same, got 1x1x32 -> 1x1x32x32`，用 compile-only probe 确定性复现：`chunked` + `jax.checkpoint` 在 288 残基（256+32 分块）等长度组合下触发 JAX 0.11.2 编译 bug；同一路径切换 `xla` 后编译通过。
+- 将 BindCraft2 默认 attention backend 从 `chunked` 改为 `xla`，保留环境变量覆盖能力；注释记录 `chunked` 的 reshape 问题和 `cudnn` 在 RTX 5090 / CUDA 13 / cuDNN 9 上的 CUDA graph capture 问题。
+- 向用户明确：该改动不是更换 JAX，而是更换 JAX 之上的注意力计算实现；`xla` 走 XLA 编译的通用实现，`chunked` 是显存优化分块实现，`cudnn` 调用 fused attention kernel。
+
+#### 四、根治自定义靶点残基范围在生成、序列替换、重折叠三处不一致的问题
+
+- 回溯 5O45 案例：target A 链原始为 1–129，其中 117–129 附近为 His-tag；agent 发起任务前根据结合区域将 `custom_target_input` 修正为 `A1-116`，但 BindCraft2 / BindCraft / Genie3 只接受整链，仍生成 129 aa target，导致 evaluate 的 `replace_seq_in_generated_pdb` 断言「generated 129 vs target 116」。
+- 第一层修复（生成侧）：在 `wrapper_base.py` 新增通用 `crop_target_pdb_to_input()`，BindCraft2、BindCraft、Genie3 启动前按 `target_input` 裁剪 target PDB 并保留原残基编号；`Backend/main.py` 新增生成后统一检查 `_validate_wrapper_target_range()`，逐 PDB 比较生成 target 链与范围内实际残基数，不一致直接报出模型、文件和期望值，避免问题拖到 evaluate。
+- 第二层修复（评估侧，Resume 后暴露）：生成侧已统一为 116 aa，但 ESMFold2 / AF2 重折叠仍从完整 target PDB 取 129 aa 序列，refold 复合物与生成复合物长度不同，最终在 complex RMSD 的 `assert coors_1_atom37.shape == coors_2_atom37.shape` 崩溃。
+- 在 `run_binder_eval()` 中按 `target_residue_ranges` 先写裁剪后的 target，再用于序列替换和重折叠；抽出 `write_cropped_target_pdb()` 供生成侧与评估侧共用。该修复位于所有蛋白 binder 模型的公共评估路径，而非只修 BindCraft2。
+- 对失败 run 清理旧 eval 目录、保留 7 个已生成设计后 Resume：generate 自动跳过，evaluate 完整跑通。最终任务状态 `completed`，7 个样本，均值 pLDDT 87.27、i_pTM 0.789、binder scRMSD 0.939、complex scRMSD 0.876、DockQ 0.859（最佳 0.926）。
+
+#### 五、修复 Reports 中 Generate 显示 0 files
+
+- 根因：`_list_result_files()` 仍按旧的 `runtime/inference/<config>_<task>_<run>` 路径查找生成结构，而 wrapper 模型实际写入 `runtime/model_workspace/<backbone>/<scene>/<task>/<id>`，导致 Generate 分组为空；evaluate / analyze 因位于 run 目录而正常。
+- 改为复用统一的 `_inference_dir_for_task(task)`，同时兼容新旧布局，并处理返回 `None` 的情况。对该 5O45 run 实测：Generate 7 个 PDB、Evaluate 4 个 CSV、Analyze 1 个汇总 CSV；结果 ZIP 下载也随同一分组函数恢复。
+
+#### 六、精简记忆更新卡与已完成任务节点的视觉表达
+
+- `MemoryUpdateCard.jsx`：更新项由「旧文本（删除线）→ 新文本」改为只展示更新后的 memory 内容，与新增项使用一致的绿点样式；纯删除项不再展示。
+- `AgentChat.jsx`：已完成 plan step 去掉删除线和额外 opacity 弱化，保留浅绿背景、绿色勾选与弱化文字色。全前端 grep 确认无残留 `line-through`，`vite build` 通过。
+
+### 结果与产出
+
+- RF3 从指标选择、preset、Backend flag、wrapper eval config 到真实 AME 重评估完整打通；Standard 保持快速 ESMFold2 路径，Full 才包含 RF3 ligand-pose 等重指标，manual configuration 与 catalog 同步。
+- 自定义靶点范围问题形成「启动裁剪 → 生成后校验 → 评估序列替换裁剪 → 重折叠裁剪」的闭环，覆盖 BindCraft / BindCraft2 / Genie3 及公共评估链路，同类长度不一致不再以深层 shape assertion 的形式暴露。
+- BindCraft2 在 5O45 上完成 15 条 trajectory、7 个设计并完整通过 evaluate；Resume 可复用已有生成结果，不必重复跑模型。
+- Reports 的 Generate 文件列表与 ZIP 下载恢复，wrapper 任务可直接下载 7 个生成 PDB 和评估表格。
+- 回归结果：Backend **219 passed**；ProteinHarness **306 passed**；`tests/test_new_model_wrappers.py + test_model_wrappers.py` **43 passed**；`tests/` **78 passed**；ESMFold2 adapter **16 passed**。前端生产构建通过。
+- 清理了无用测试文件与失败 run 的陈旧 eval 产物，保留可复用的生成结构和真实日志。
+
+### 遇到的问题及解决
+
+- **第一次修复后 Resume 仍失败**：生成侧 129→116 已解决，但 evaluate 另有一份完整 target 序列来源。说明只在模型入口裁剪不够，必须沿「target PDB 的所有消费点」排查；最终把裁剪放进公共评估入口，覆盖所有 folding method。
+- **JAX 报错初看像形状参数传错**：通过 compile-only 对照实验确认是 `chunked` attention 分块与 `jax.checkpoint` 在特定残基长度下的编译器问题，不是 binder/target 输入形状错误；切换默认 backend 后同长度可编译。
+- **测试全量跑时 SQLite 导入失败**：定位为运行环境的 `LD_LIBRARY_PATH` 遮蔽，而非代码或数据库损坏；固定 CUDA + 系统库路径后全套测试恢复。
+- **Generate 0 files 容易被误认为生成失败**：实际 7 个 PDB 均在 workspace，问题在结果枚举仍使用旧目录约定；改用统一路径解析器后，文件列表和 ZIP 同时修复。
+
+### 下一步计划
+
+- 重启 Backend 使 Reports 文件列表修复生效；前端两处样式改动随下一次构建部署上线。
+- 补齐评估侧 target 裁剪的回归测试：覆盖 ranged target 的 ESMFold2/AF2 输入序列长度与 RMSD 计算，防止后续新增 folding method 再次绕过。
+- 排查 AF2 supplementary score-only pass 的 `expected str, bytes or os.PathLike object, not NoneType`：当前 ESMFold2 主评估与 RMSD 正常，但 i_pAE / min_i_pAE / ipSAE 等 AF2 补充指标可能为空。
+- 推进 PD-L1 target identity 统一：`custom_rcsb_5niu`、`custom_9a20be7c_rcsb_5niu`、`rcsb_5o45` 仍造成 cohort 碎片化；跨结构比较前需按残基编号对齐（5NIU 与 4ZQK-A 编号一致，5O45 因 N 端多一个残基整体 +1）。
+- 清理本轮验证残留：`/tmp/rf3_wrapper_check`、`/tmp/bc2_*`、`/tmp/bindcraft2_xla_check*`、`/tmp/bc2_compile_probe.py` 及对应临时日志。
 
