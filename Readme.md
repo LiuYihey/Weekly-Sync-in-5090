@@ -2313,3 +2313,70 @@ cannot open '.../.git/worktrees/nanobody/FETCH_HEAD': Permission denied
 - 推进 PD-L1 target identity 统一：`custom_rcsb_5niu`、`custom_9a20be7c_rcsb_5niu`、`rcsb_5o45` 仍造成 cohort 碎片化；跨结构比较前需按残基编号对齐（5NIU 与 4ZQK-A 编号一致，5O45 因 N 端多一个残基整体 +1）。
 - 清理本轮验证残留：`/tmp/rf3_wrapper_check`、`/tmp/bc2_*`、`/tmp/bindcraft2_xla_check*`、`/tmp/bc2_compile_probe.py` 及对应临时日志。
 
+---
+
+## 汇报日期 2026-12-18：模型无关 Provider 适配层 + Interleaved Thinking 保真 + ACP 上下文管理 + 模型面板/聊天 UI/移动端全面重构
+
+### 工作内容
+
+#### 一、模型无关 Provider 适配层与 interleaved thinking 全程保真
+
+- 新增 `ProteinHarness/provider_adapter.py`：冻结 `ProviderCapabilities` 能力矩阵（thinking_modes、requires_adaptive_thinking、supports_interleaved_thinking、forced_tool_choice_with_thinking、supports_prompt_cache、summary/recovery 策略、foreign_signature_mode），统一 `detect_provider`、`get_capabilities`、`resolve_thinking_payload`、`build_beta_header`、`prepare_history_messages`、`normalize_usage`、`compute_context_stats`、`accumulate_usage` 等接口。
+- 探针确认并固化两张 Provider 差异：DeepSeek 支持 `disabled` 且接受含 thinking 的历史；MiniMax 强制 adaptive（`thinking.type=disabled` 必 400），summary 用 adaptive、recovery 省略 thinking；两者均支持 `prompt-caching` + `interleaved-thinking` beta 及跨模型外来 signature。
+- `ProteinHarness/llm_client.py`：`LLMTurnResult` 新增 usage；重试计划扩展为 `(cache_system, allow_thinking)` 组合，按 Provider 拒绝原因自动降级；流式从 `message_start` / `message_delta` 采集 input / output / cache_read / cache_creation token；thinking + assistant 历史全量保留（含跨模型切换），不再剥离。
+- `Backend/llm_models.py`：前端展示名统一小写 `deepseek-flash` / `minimax-flash`，后端内部 ID 保持兼容；移除 per-user 默认模型偏好存储与 `/api/agent/preferences` 接口，新会话默认固定 `deepseek-flash`。
+
+#### 二、在自有 Harness 内实现 ACP（Active Context Pruning）上下文管理
+
+- 新增 `ProteinHarness/context_acp.py`、`ProteinHarness/executors/context_acp.py`：append-only canonical history、稳定 ref `m00001…`（铸造一次不重用）、LSM T1→T2→T3 blocks、稳定保护集（boot prompt / 当前轮 / 近尾 / 待完成 tool_use-tool_result 对）、模型编写摘要 + 机械摘要兜底、`compress / decompress / search_context / acp_status` 四个工具（注册到 `registry.py`、由 `prompt_builder.py` 注入使用规范）。
+- 自动压缩与回滚：block 压缩后若 prompt 反而变长自动 `_rollback_block`；候选排除已被活跃 block 覆盖的 ref；危险区域不压缩；nudge 按每 50K token 增量触发；状态持久化在 session.metadata 并在启动时清理孤儿 ref。
+- 清理 `ProteinHarness/context_compaction.py`：删除 `strip_thinking_blocks` / `_strip_stale_thinking`，保留 `prune_tool_results` 仅作 overflow 兜底；新增 `test_provider_adapter.py`、`test_context_acp.py`，并补充 thinking 永不剥离、全量保留与 MiniMax recovery 不下发 disabled 等用例。
+
+#### 三、模型面板仪表盘 + LiteLLM 账户级今日用量
+
+- 新增 `Backend/llm_usage.py` 与 `/api/agent/usage/today`：通过 LiteLLM `/spend/logs/v2` + `x-litellm-end-user-id` 头按登录邮箱归因，按本机时区计算今日 UTC 边界（`YYYY-MM-DD HH:MM:SS`）、分页聚合 total/prompt/completion/cache token 与请求数，带 5s 缓存与 `refresh=1` 强制刷新；Bio/HTS 直连回合与同步 LLM 调用补齐 `end_user_id` 归因。
+- 前端模型面板精简：移除 `AGENT MODEL` 标题、模型描述、`Default` 徽章、`Set as my default`、底部说明与 `makeDefault` 请求；仅保留模型名 + 选中对勾。
+- 仪表盘改为无嵌套框、三列等分（`repeat(3, 1fr)`）：上下文占用圆环、KV Cache 命中率、今日已消耗 token；去掉命中率底部灰色进度条；面板打开时每 2.5s 轮询并强制刷新，回合结束后 1.2s / 3.5s 补刷新，适配 LiteLLM 日志异步落库。
+
+#### 四、输入框、Header 四按钮、气泡与 Markdown 渲染
+
+- Composer 改为单行：`📎  Ask anything…  deepseek-flash ⌄  ➤`，Ask anything 直接紧跟附件按钮；模型选择器移到右侧并右对齐弹出；弹窗简化为模型列表 + 选中态。
+- Header 右侧四操作（Memory / History / New chat / 全屏）统一为无边框纯文字图标按钮（`.agent-header-btn`：28px 高、13px 图标、12px 字、同色系；Memory 仅靠绿色/灰色表示开关，去掉 ON/OFF），Bio / HTS 同步。
+- 窄屏适配：header 强制单行不换行，容器宽度 ≤760px 时按钮文字隐藏只留图标（tooltip 保留），二级描述始终保留并省略号截断，不再 `display:none`。
+- 气泡样式：用户/助手四角统一 14px、去掉直角；`fit-content` 长度自适应，最长受气泡列上限约束；修复 markdown 首尾 margin 导致的上边距偏宽（首尾子节点 margin 归零 + padding 8/16/10）；用户消息也通过 `AssistantMarkdown` 渲染（新增 `variant="onDark"` 深色气泡配色：标题、加粗、列表、行内代码、链接、表格、引用、代码块）。
+- 设计 Agent 协议标记由 `[[END_CHAT]]` 改为 `[END_CHAT]`（`text_sanitize.py` 正则兼容两种写法；`CORE.md`、`agent_loop.py` 提示词/日志/注释同步）；修复流式分片在 `[` 处切断导致正文残留 `[` 的问题（partial marker 前缀检测包含单字符 `[`），实测模型输出落库/展示为干净 `pong`。
+
+#### 五、宽度统一、折叠动效与移动端/Plan 侧栏适配
+
+- 新增 `Interface/src/lib/chatLayout.js` 统一列宽常量：非全屏 80%，全屏 `min(100%, 860px)`；`ChatRailRow`、气泡行、卡片、dispatch、artifact 卡片（去掉 80%/420/800/1120 等历史上限）、Bio/HTS evidence/paper/report 卡片及 SubagentBanner 全部对齐同一气泡列上限。
+- 折叠动效统一：`.collapse-grid` 改为 420ms `cubic-bezier(0.22,1,0.36,1)` 高度 + 460ms `cubic-bezier(0.34,1.32,0.64,1)` 内容微弹；覆盖 ThoughtPanel、AgentDispatchCard findings、HTS 证据分组与 SectionRow 展开更多、Bio PaperCard 摘要（80px→1fr）、TaskDetail / TaskDetailReplica StepReportCard、ValidationPanels MetricRow（DesignWizard Advanced evaluation 复用同一 class）；下拉、弹窗、历史面板等非折叠键不改。
+- 新增 Plan sidebar 响应式：用 `ResizeObserver` 监听外层布局可用宽度，<1100px 自动收起（覆盖 ≤1024 视口，也避免 inline 卡片被 304px 侧栏挤压聊天区）；右侧边缘显示浮标（图标 + 进度 `0/2`），点击滑出 304px overlay 抽屉 + 半透明遮罩（支持 X / 点击遮罩 / Esc 关闭），不改变聊天列宽；桌面 fullscreen 宽屏仍常驻右侧栏。
+- 移动端紧凑密度（`@media (max-width: 768px)`，由视口宽度触发，不做 UA 嗅探）：标题 14px、副标题 11px、气泡 12.5px / 内边距 7/12/9、消息区与输入区 padding 收紧、logo 28px、切换器 25px、按钮 30px；输入框保持 16px 防 iOS 聚焦自动放大；`.design-wizard-page` 手机端 padding 缩为 22px 12px；修复移动端内容列 `minWidth:auto` 被撑宽导致发送按钮被裁切的问题，并给 placeholder 加 nowrap 省略。
+
+### 结果与产出
+
+- Provider 适配层 + ACP 已接入真实网关并实测：DeepSeek 返回 thinking+text、跨模型携带 foreign signature 正常、MiniMax/DeepSeek summary 成功、usage/cache 统计正确；历史 thinking 全量保留。
+- 针对性单测：`Backend/test_llm_usage.py`、`text_sanitize`、`provider_adapter`、`context_acp`、`llm_client` 合计 **59 passed**；全量 `pytest ProteinHarness -q` **333 passed**，另 10 项 `test_generate_report_pdf_consent.py` 为既有事件循环环境失败（与本轮改动无关）。
+- LiteLLM 今日用量实测：测试账户 `/api/agent/usage/today` 返回 `available:true, total_tokens:167336, requests:12, models:deepseek-flash`，前端面板显示 `Today 167k tok`；KV Cache 命中率随 SSE 每轮 usage 更新（首次 20%，第二轮 99%），上下文圆环 7%。
+- Playwright 生产页面验证：1440px fullscreen / inline 与 820 / 740 / 390 多档宽度下，header 单行高度 67→59px、四按钮等高潮无边框、窄屏图标化、描述始终省略可见；composer 单行各控件中心线一致（桌面 47px 高）；面板三列各 100px、无灰色横线；390px 下无横向溢出、气泡 12.5px/16px 输入框正常；820px 下 Plan 侧栏隐藏并可通过浮标打开 304px 抽屉，聊天列宽保持 805px 不被挤压；折叠实测中间态 `grid-template-rows` 与内容 opacity 均为连续过渡。
+- 构建部署：前端 `index-CKxitJew.js` + `index-XMrmO95C.css` 已同步至 `Backend/static` 并清理旧 hash；`http://127.0.0.1/` 返回新 bundle、HTTP 200；`bindagent.service` active（新代码已重启生效）。
+
+### 遇到的问题及解决
+
+- **MiniMax `thinking.type=disabled` 必 400**：先做探针确认实际能力，再以 `ProviderCapabilities` 能力矩阵驱动 thinking/summary/recovery 策略，而非按厂商名硬编码；DeepSeek/MiniMax 各自适配且保持统一接口。
+- **ACP 压缩后 prompt 反而变大**：在 `auto_compress` 中加入压缩前后 token 对比，`after >= before` 自动回滚 block，避免"越压越大"。
+- **ACP ref 范围过滤 / 保护集误判**：初版用 index 与 ref 编号比较导致范围不匹配，改为解析 ref 数值；`protected_refs` 跳过带 tool_result 的 user 消息；候选压缩排除已被覆盖 ref；`cache_hit_rate` 在无缓存遥测时返回 None 而非误导性的 0%。
+- **前端 TDZ 崩溃**：`refreshTodayUsage` 的 `useEffect` 误插在 `useCallback` 定义之前，导致 `Cannot access 'Yn' before initialization`；将 effect 移到定义之后修复。
+- **`[END_CHAT]` 残留 `[`**：模型流式输出在单个 `[` 处切分，旧 partial marker 检测仅检查长度 ≥2 的前缀；改为包含单字符 `[` 并同时兼容旧双括号写法，实测输出干净为 `pong`。
+- **移动端发送按钮被裁切**：`.agent-messages` 父级 flex 列 `min-width:auto` 被内容撑到 416px（页面仅 325px）；给内容包裹层与主列补 `minWidth: 0` + `width: 100%`，并收紧移动端 wizard 外边距与 placeholder nowrap，390px 下所有控件回到视口内。
+- **桌面 inline 被 Plan 侧栏挤压**：仅按视口 ≤1024px 判断时，1440 桌面 inline 仍会因页面最大宽 1100 被 304px 侧栏挤到 730px，同时触发 header 图标化；改为按外层布局实际宽度 <1100px 自动收起 Plan，1400 宽屏 fullscreen 仍常驻，inline 聊天区恢复 1050px。
+- **header 四按钮风格不一致 / 窄屏两行**：去掉旧的 `flex-wrap: wrap` 与 `flex:1 1 100%` 强制换行规则，统一按钮 class 与容器查询图标化，移除 `.agent-chat-subtitle { display:none }`，保证描述只截断不消失。
+
+### 下一步计划
+
+- 为响应式布局补自动化回归：将 390/740/820/1440 断点、header 单行/图标化、Plan overlay 抽屉与三列仪表盘写入 Playwright 断言，避免后续样式改动回归。
+- 真机复测移动端：iOS Safari 输入框 16px 防缩放、安全区/横屏、触控热区与 `100dvh` 兼容性；必要时为移动端单独评估字体/密度 token。
+- 补齐用量归因：目前设计/Bio/HTS 主回合与同步调用已带 `end_user_id`，后台进度说明、literature 报告生成等异步辅助 LLM 调用尚未全部归因，后续统一从会话 owner 注入。
+- 处理既有测试环境中 `test_generate_report_pdf_consent.py` 的 10 个 event loop 失败（与本轮无关，但影响全量绿灯）；并按需把 `llm_usage` 的缓存刷新策略/分页边界补 mock 单测。
+- 观察 ACP 在长会话中的实际压缩收益与 KV cache 命中率变化，后续可将今日用量聚合扩展到按模型/按天趋势图及预算告警。
+
