@@ -2380,3 +2380,68 @@ cannot open '.../.git/worktrees/nanobody/FETCH_HEAD': Permission denied
 - 处理既有测试环境中 `test_generate_report_pdf_consent.py` 的 10 个 event loop 失败（与本轮无关，但影响全量绿灯）；并按需把 `llm_usage` 的缓存刷新策略/分页边界补 mock 单测。
 - 观察 ACP 在长会话中的实际压缩收益与 KV cache 命中率变化，后续可将今日用量聚合扩展到按模型/按天趋势图及预算告警。
 
+## 汇报日期 2026-12-25：常规模式“部分交付 + 明确边界” + Explore Mode 第一期（真 Persistent 多路径探索 / Brokered 联网 / 共进化）
+
+### 工作内容
+
+#### 一、常规模式：非管线科学问题改为“部分交付 + 明确边界”，不再直接拒答
+
+- 针对历史拒答题“生成氨酰合酶（aaRS）突变体提高非天然氨基酸插入效率是否可行”，重写 `ProteinHarness/agents/design/CORE.md`：新增 `Non-pipeline scientific requests — partial delivery + clear boundaries` 段落，明确既有酶突变体优化等科学问题不强行塞进 `ame_scaffold` / `ligand_binder` 管线；统一四段式交付（Delivered now / Evidence-based inference / Current boundary / Path to go further），并禁止编造 PMID/DOI/PDB 与效率数值。
+- `ProteinHarness/llm_client.py`：身份注入由“NOT a coding assistant / NO filesystem / ONLY help with ProteinCraft”等封闭式禁令改为科研助手身份（protein design, protein engineering, and protein science research on the ProteinCraft platform）；`design/CORE.md` 中 `You have no filesystem — use harness tools only` 改为 `Use the provided sandbox filesystem tools and harness tools.`。
+- 附件能力说明补齐：`<USER_ATTACHMENT path="data/...">` 非 PDB 附件要求 Agent 用 `read_file` / `run_analysis_code` 实际读取，不能声称无法打开。
+
+#### 二、Explore Mode 第一期（真 Persistent 架构核心闭环）
+
+- 新增后端模块 `Backend/explore/`：
+  - `store.py`：SQLite（`runtime/explore/explore.db`，WAL + RLock）表 `runs / nodes / events / questions / jobs / model_signals / skill_candidates`，覆盖运行、分支树、事件溯源、问答、后台作业、模型信号与共进化候选。
+  - `policy.py`：预算归一化与成本估算、预算触顶判定、暂停后 deadline 顺延、磁盘安全地板（默认 20GB 可配）、完成校验（artifacts 文件存在且非空、无阻塞问题）、`ask_user` 结构校验与密钥占位符解析。
+  - `runner.py`：`ExploreManager`（启动/暂停/继续/取消/steer/应答/启动恢复/快照）+ `ExploreHost` 工具分发；后台进程内异步任务与 SSE 解耦，关页面继续跑，`startup_recover()` 自动续跑 `running` run。
+  - 持久 Goal 状态机 `update_goal`（`set_brief / propose_branches / update_branch / complete / blocked`）：`complete` 由宿主机证明型校验后 `ToolResult(terminal=True)` 立即结束；`blocked` 必须同一阻塞跨 ≥3 个不同 goal 轮且 ≥2 条子分支 pruned/failed（同轮回环只计 1 次）；预算/时间触顶自动发 `approval` 选择卡（推荐“追加预算继续探索” vs “用当前成果收敛交付”，后者走宽限期自动生成非空阶段报告并注册 artifact → `completed`）。
+  - `broker.py`：Brokered 受控联网工具（SSRF 校验 `validate_http_url`、统一错误码）：DeepSeek `/v1/tools/search`（缓存命中 cost=0、count 上限 20、raw JSON + digest MD 落 `sources/`）、`/v1/tools/fetch`（正文落盘 md + excerpt）、GitHub 仓库/代码搜索（403/429 → rate_limited、401 → auth_required）、`github_read_file`（raw 域名不占 API 限额）、`git_clone`（仅允许 `https://github.com/owner/repo`，禁用 hooks 浅克隆并记录 commit）、HF 模型搜索与信息。
+  - `downloads.py`：`DownloadManager` 预检（hf_model_info / 大小 / max_bytes / 磁盘地板）→ 立即返回 `job_id` + `virtual_dir`，后台 `snapshot_download` 落盘并写 `.proteincraft_download.json`，成功/失败记 model signal 并回调写完 `inbox.json`；失败返回 `manual_instructions` 指导手动下载；支持取消。
+  - `uploads.py`：`UploadManager` 任意后缀均可上传（仅拒绝 `..`/路径分隔符/空名/超 220 字节），`classify_attachment` 按后缀智能路由：模型权重 → `data/models/uploaded/`，结构/文档/表格/序列/压缩包/代码配置 → `data/attachments/`，并返回 `file_kind / safe_to_load / note` 中文处理提示；分片严格顺序偏移 + `abort_upload`。
+  - `pubmed.py`：直连 NCBI E-utilities（esearch/efetch XML），解析 PMID/DOI/摘要落 `sources/pubmed_*.json`。
+  - `secrets.py`：`SecretVault`（0600 文件 / 0700 目录）保存 `is_secret` 回答，运行时替换为 `secret_ref:sec_...`。
+  - `routes.py`：`/api/explore` 路由（runs CRUD / pause / resume / cancel / steer / answer / 分片上传 / skills / coevolution 蒸馏与发布下线）。
+  - `coevolution.py`：`SkillDistiller` 用结构化 tool_use `submit_skill_distillation`（`worth_saving / skip_reason / failure_attribution`）；`verify_candidate` 静态安全扫描（禁联网/子进程/动态执行/密钥硬编码/路径硬编码、SKILL.md 长度与占位符检查）+ 真实沙箱 `ARGS={'__smoke__': True}` 自检；`publish_candidate` 版本化发布到 `ProteinHarness/skills_library/<slug>/`，`unpublish_skill` 归档回滚。
+- 新增 14 个 Explore 工具（`agents/explore/profile.yaml` 共 38 工具）：`ask_user, update_goal, web_search, web_fetch, github_search, github_read_file, git_clone, hf_search_models, hf_model_info, download_hf_model, get_explore_job, install_packages, list_skills, read_skill`，并复用 design 工具（`search_pubmed` 在 runner 拦截走 PubMed 直连、`run_model` 直接走队列不弹确认卡）；`list_skills` / `read_skill` 同时开放给 design 与 explore（`read_skill` 物化脚本到 `data/skills/<slug>/`）。
+- `Backend/main.py`：`_init_explore_mode()` 完整接线（store/broker/downloads/uploads/vault/manager/distiller/context_hooks/会话同步/上报/启动恢复）；新增 `/api/agent/upload_file` 统一流式分片上传端点；会话同步 `_session_for_update` 冷缓存时从 `agent_persistence` 水合真实历史并写真实 user/assistant 消息，`_notify_session_once` 幂等去重。
+- `ProteinHarness/skills_lib.py`：新增技能库读写与版本归档（`list_skills/get_skill/publish_skill/render_skill_md/parse_frontmatter/validate_slug`）。
+- `ProteinHarness/llm_client.py`：`stream_complete_with_tools` 流式消费 thinking/text/tool_use；thinking 启用时透传 `output_config`（含 reasoning effort），被拒自动去参重试；支持 `request_timeout_s`（默认 180s，Explore 600s）与 `log_sse_trace` 显式开关；修复汇总日志 `input_keys=[]`。
+
+#### 三、前端 Explore UI 与模型菜单 / 统一附件入口
+
+- 新增 `Interface/src/lib/exploreState.js`（+ `exploreState.test.js` 12 项单测）：推荐项识别、草稿校验、答案/跳过载荷、耗时/字节/金额格式化、活跃问题挑选、分支树构建、快照合并等。
+- 新增 `AskQuestionCard.jsx/.css`（TRAE 风格选择卡，含推荐徽标、多选、密钥输入、已结算态 `AskQuestionSettledCard`）、`ExploreRunCard.jsx/.css`（状态、资源消耗 `tabular-nums`、暂停/继续/取消两击确认、分支树与剪枝原因折叠、产物下载），并删除旧 `ExploreModelUpload`。
+- `AgentChat.jsx` 集成：Explore 运行轮询（2s）、steer / 新建 run、问题应答回传、运行卡与活动流 `ExploreActivityFeed`（Grid `0fr→1fr` 折叠）；回形针去掉 `accept`，`.pdb` 仍走原 `/api/upload_target`，其他任意文件走 `/api/agent/upload_file`（404/405 回退 `/api/explore/uploads/*` 分片），消息带 `<USER_ATTACHMENT ...>` 处理提示。
+- 模型菜单三项互斥并列：`deepseek-flash`、`minimax-flash`、`探索模式 / Explore Mode`（中英双语跟随系统语言）；选中 Explore 固定 `deepseek-flash`，切回普通模型自动退出；Explore 文案按用户要求改为 `Agents` 同款艺术字（Georgia/Palatino 斜体、字重 500、绿→青绿渐变文字、透明填充），去掉 Compass 图标与右侧模型后缀，并按反馈缩小字号（菜单 14px、输入栏 12.5px）。
+
+### 结果与产出
+
+- 后端全量测试 **606 passed**；前端单测 **73 passed**；前端 `npm run build` 成功并部署至 `Backend/static`；Playwright v1/v2 与模型菜单艺术字检查均通过（0 页面错误）。
+- 真实 API 实测：`deepseek-flash` + `effort=max` 流式两轮 tool_use 正常返回；常规模式对 aaRS 原题输出“部分可行”的四段式答复并指出不应走 `ame_scaffold` 管线。
+- 真实 aaRS Explore run `er_8cec36de9cba` 全链路验证：进程中途被 kill → 新进程 `startup_recover()` 恢复续跑 → 中途外部 steer → 最终 `completed`，产出 `artifacts/aars_explore_report.md`（22,688 字节）、`aars_candidates.csv`（16 行）、`reproducibility_manifest.json`；报告引用的 **15 个 PMID 全部可在持久化 tool_result 中溯源，0 编造**。
+- 共进化实测：真实沙箱自检 `exit_code: 0`、候选 `verified`，管理员发布与 `unpublish` 回滚验证通过；真实 HF 异步下载 `esm2` config/README 至用户 `data/models/...` 成功；真实 GitHub raw 文件读取成功。
+- 后端服务 `bindagent.service` 已加载新代码（`/api/agent/upload_file` 已生效，无鉴权返回 403 而非 404）。
+
+### 遇到的问题及解决
+
+- **`asyncio.create_task(Future)` 抛 TypeError（Py3.12）**：`wait_for_question` 旧实现仅因测试 `timeout_s=0` 未进入等待而假通过；改为直接把 Future 放进 `asyncio.wait({fut, wake_task})`，先清 `wake_event`，并新增断言首个 `tool_result` 必须含 `{"pending": true, "callId": ...}`。
+- **`blocked` 轮次计数把 0 当假**：`int(run["block_count_round"] or -1)` 导致同轮重复累加；改为 `is not None` 判定并区分同轮只计一次，补多轮死胡同分支测试。
+- **`register_artifact`/`list_artifacts` 未赋值导致 AttributeError**：构造参数分支遗漏赋值，改为始终绑定。
+- **同一问题重复弹卡**：模型在工具间隙重复 `ask_user` 生成重复卡片；在宿主 `_tool_ask_user` 按同 run 开放问题 id 做幂等，复用原 `call_id`（blocking 重试同样复用）。
+- **冷缓存恢复丢完成消息**：`_get_or_create_session` 建空壳会话导致非 durable 不落库；修复为优先按 ID 从 `agent_sessions` / `agent_persistence` 水合，实测原会话消息 2→3 且 `is_durable_session=True`。
+- **非流式 + `effort=max` 长时间卡住**：140s 无返回；切换为流式 `stream_complete_with_tools` 后立即产出 `thinking_phase` 与工具调用，旧进程残留的 `running` run 还成为真实崩溃恢复样本。
+- **`stream_complete_with_tools` 汇总日志 `input_keys=[]`**：局部 block 未写回 `content_blocks`；补写回后恢复真实 `ToolCallBlock.input`。
+- **工具 YAML flow mapping 内冒号导致解析错误**：4 个新工具描述改为块式或加引号。
+- **`UploadFile.seek(0,2)` TypeError**：改为对 `file.file` 做 `seek(0,2)/tell/seek(0)`；`UploadManager` 测试在 tmpfs（~18GB 可用）被 `min_free_gb=50` 拦截，改为测试传 0.5 且生产支持环境变量配置。
+- **GitHub 长句搜索 `total_count=0`**：经直连 API 证实是长句多词 AND 匹配所致（非 bug），按数据面建议在 `github_search.yaml` 提示使用 1–3 个短关键词。
+- **工程修复纪律**：按用户批评删除了 `user_declined_generate_report` 正则 gate，全程未用删改持久化消息或 prompt 禁令来掩盖流程缺陷。
+
+### 下一步计划
+
+- Explore Mode 第二期：容器内联网 bash / 第三方仓库执行、GPU 优先级与抢占、付费与配额套餐、对象存储冷热分层、eval harness（按用户决定暂缓，待后续排期）。
+- 补一次最终字号收敛后的 Playwright 视觉回归截图，并把 Explore 运行卡、问答卡、模型菜单三项并入自动化回归集。
+- 共进化冷启动：随真实运行积累 `model_signals` 与候选 skill，定期审查发布；按需配置 `GITHUB_TOKEN` 提升 GitHub 搜索限额。
+- 完善资金/资源观测与更细粒度的预算护栏（按模型/按天趋势）、长时任务告警与失败重试策略。
+- 继续扩充常规模式“部分交付”案例库（除 aaRS 外的既有酶/DNA/聚合物科学问题），确保非管线请求稳定给出有依据的边界与推进路径。
