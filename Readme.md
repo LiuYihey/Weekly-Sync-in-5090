@@ -2445,3 +2445,68 @@ cannot open '.../.git/worktrees/nanobody/FETCH_HEAD': Permission denied
 - 共进化冷启动：随真实运行积累 `model_signals` 与候选 skill，定期审查发布；按需配置 `GITHUB_TOKEN` 提升 GitHub 搜索限额。
 - 完善资金/资源观测与更细粒度的预算护栏（按模型/按天趋势）、长时任务告警与失败重试策略。
 - 继续扩充常规模式“部分交付”案例库（除 aaRS 外的既有酶/DNA/聚合物科学问题），确保非管线请求稳定给出有依据的边界与推进路径。
+
+## 汇报日期 2026-12-25（续）：state/actions 范式系统改造 —— 统一 State Plane / 模型自建动作库 / Pipeline 能力原语化 / 状态驱动清死代码 / 受限 shell + Security Reviewer
+
+### 工作内容
+
+#### 一、方案 A：统一 State Plane（state 可寻址）
+
+- `Backend/experiment_catalog.py`（CATALOG_VERSION=4）：新增 `targets`、`models`、`model_runs`、`target_memory` 四张表；`_target_rows` 聚合靶点运行数/模型/场景/首末时间，`_model_runs(owner)` 扫描 `runtime/model_runs/*/run.json`，`_target_memory_rows(owner)` 取用户记忆 dry items/bullets；`catalog_meta` 增加 target_count / model_count / model_run_count / memory_item_count，并在 `ensure_catalog` 过期判断中引入 `memory_version` 与 `model_runs_mtime`。
+- 新增 `ProteinHarness/executors/session_state.py` 与 `get_session_state` 工具：只读返回 session_id / task_id / model_id / memory_enabled / active_target_key / session_target / plan_steps / read_wikis / literature_dispatches / hts_dispatches，模型不再靠猜会话状态。
+- `query_table` 描述与 footer 更新为新表计数（targets / models / model_runs / memory_items）；`WIKI_experiment_data_map.md` 补齐表结构与工具映射。
+
+#### 二、方案 B：模型自建动作库（渐进式披露）
+
+- 沙箱 MCP（`Backend/sandbox/mcp_server.py`）新增 3 个工具：
+  - `edit_file`：精确字符串替换（`old_string/new_string/replace_all`），缺失、歧义、无变化均明确报错，返回 replaced/bytes。
+  - `run_script`：运行 `data/**/*.py` 脚本（≤200KB），通过全局 `ARGS` dict 传参，复用 `_execute_python_source`（90s 超时、输出裁剪、artifacts 自动注册）。
+  - `list_scripts`：只返回 `data/scripts` 下脚本的相对路径 + 一句话描述 + `# args:` 提示，**不返回源码**，按需再读，避免脚本全文挤占上下文。
+- `ProteinHarness/executors/sandbox_tools.py` 补齐 `EditFileExecutor / RunScriptExecutor / ListScriptsExecutor`；新增/更新工具契约 YAML；`registry.py` 注册；`WIKI_analysis.md` 增补“沉淀可复用脚本 / 编排评估能力 / 调用外部 CLI”章节。
+
+#### 三、方案 D：Pipeline 能力原语化（Hydra 全流程拆阶段）
+
+- 新增 `Backend/pipeline_stages.py`：`STAGES=(generate, evaluate, analyze, dockq, diversity, rosetta, validation)`、`POST_STAGES`，提供 `run_stage(task_id, stage, force=False)`、`run_post_stages`、`run_full_pipeline`、`StageError`；generate 支持 wrapper 与 native 两条路径，evaluate/analyze 走 Complexa 步骤，dockq/rosetta 受 validation_plan 控制，validation 异常写入任务状态但不致命。
+- `Backend/main.py`：从 `_run_pipeline` 抽出 `_build_pipeline_plan`（req/validation_plan/run_name/steps/路径与配置），`_run_pipeline` 收敛为薄编排器调用 `run_full_pipeline`，删除 `_run_pipeline_post_steps`；新增 `PipelinePreconditionError`、`_GlobalsProxy`、`_backend_module()` 供测试/模块注入。
+- 新增 `run_pipeline_stage`（按 stage 或 stages 列表执行，校验归属、不创建 task、eval 完成自动 finalize）与 `run_recipe`（声明式编排评估/计算能力，MAX_STEPS=12，可组合 `query_table / score_sequence / rank_binder_shortlist / run_script / list_scripts / run_analysis_code / predict_structure / run_pipeline_stage / run_command`，默认遇错停止、`predict_structure` 不劫持 active target；commit/approval 类工具禁止入 recipe）。
+- 新增 `WIKI_pipeline_stages.md` 并在 `WIKI_INDEX.md` 注册，`CORE.md` 增补 state 查询与 Pipeline stages 章节。
+
+#### 四、方案 C：状态驱动替换 + 清理死代码
+
+- `ProteinHarness/action_guard.py` 系统性重写为**纯状态契约**：仅保留 `needs_write_todos_recovery`（write_todos 已调用但 plan_steps 为空）与 `needs_integrated_summary_recovery`（文献检索后未写 integrated summary）；删除 `user_declined_generate_report`、`assistant_promised_*`、`promised_step_missing_from_plan`、`needs_generate_report_recovery`、`needs_launch_recovery`、`needs_literature_recovery`、`user_requested_*`、`build_pending_action_reminder` 等全部基于措辞/正文的正则判断。
+- `ProteinHarness/agent_loop.py`：`_forced_round_tools` 只依据 `plan_manager.launch_step_ready(plan_steps)` 强制 launch；移除 pending_action_reminder 注入与相关 import；`main.py` 删除 3 处 `latest_user_message` 注入及 `_agent_orchestration_enabled`。
+- 删除 `ProteinHarness/launch_guard.py`、`ProteinHarness/executors/parse_pdb.py` 与 `ProteinHarness/tools/parse_pdb.yaml`（后端已自动解析上传 PDB）。
+- 删除 `generate_report` 的措辞 consent gate（`executors/report.py` 不再检查用户是否拒绝）；改为 `agents/literature/CORE.md` 约定：总结后**可询问一次**是否要 PDF，仅用户肯定回复或明确要求时调用 `generate_report`，拒绝后不再追问。
+
+#### 五、受限 shell：`run_command` + 静态策略 + 独立 Security Reviewer
+
+- 新增 `Backend/sandbox/command_policy.py`：命令白名单（ffmpeg/pandoc/pdf 工具/imagemagick/zip/fpocket/freesasa/mkdssp/tm-align/ls/cat/head/tail/wc/sort/uniq/file 等），校验 argv 类型/数量/长度、禁止 `..` / 绝对路径 / `~` / 协议 URL（`http:`、`file:`、`pipe:`、`subfile:`、`data:` 等），timeout 60s 默认、上限 300s。
+- 沙箱 `tool_run_command`：argv 列表 + `subprocess.run(shell=False)`，cwd 固定 USER_ROOT，路径参数必须带虚拟前缀（`data/ artifacts/ results/ targets/`），拒绝裸文件名与相对路径（`_BARE_FILE_RE`），清理环境变量，输出截断，新 artifacts 自动登记，执行记录追加到 `<USER_ROOT>/.audit/commands.jsonl`（含审核结论）。
+- 新增 `ProteinHarness/security_reviewer.py`：无工具的独立 LLM 审核器，输出严格 JSON `{decision: allow|confirm|deny, risk, reason, safer_alternative}`，异常/非法输出 fail-closed 为 `confirm`。
+- 新增 `ProteinHarness/executors/run_command.py`：静态策略 →（拒绝即短路，不调 LLM）→ Security Reviewer → deny 直接拒绝；confirm 提示向用户确认后重试；仅 allow 才真正执行；输出 exit_code/timed_out/stdout/stderr/artifacts 并转 artifact 事件。
+- `Interface/src/components/AgentChat.jsx` 增加 `run_script / list_scripts / edit_file / run_recipe / run_pipeline_stage / get_session_state / run_command` 工具标签；`streamMessages.js` 的 `ARTIFACT_TOOL_NAMES` 增补 `run_script / run_recipe`。
+
+### 结果与产出
+
+- 全量后端 + Harness 测试 **606 passed**（26s），含本次改造相关测试 **223 passed**：新增 `CommandPolicyTests / ReviewerParsingTests / RunCommandExecutorTests`、`RunScriptSandboxTests / EditFileSandboxTests / RunCommandSandboxTests`、`test_run_recipe.py`、`test_pipeline_stage_tool.py`，重写 `test_action_guard.py`、`test_generate_report_pdf_consent.py`，catalog 新增 `test_state_tables_targets_and_models`（targets row_count=1 / run_count=2 / target_key=cd8_aa22_137）。
+- **D 真实实测（不污染真实任务状态）**：
+  - 真实任务 `59b99793`（run `protein_binder_custom_08397de8_CD8_aa22_137_proteina_59b99793`）：`run_pipeline_stage(["generate","evaluate","dockq","rosetta"])` → generate/evaluate 跳过、dockq ok、rosetta ok；`run_stage("diversity")` ok 并生成 `diversity.csv`；`run_stage("analyze")` ok；跨用户调用被拒绝（`this task belongs to another user.`）；`run_recipe([run_pipeline_stage(dockq), query_table(count)])` → Step1 ok、Step2 n=100。
+  - 真实 wrapper 任务 `8b2d25c9`（bindcraft2）：plan 解析正常，`use_model_wrapper_generate=True`、steps=[evaluate]、refold=esmfold2。
+- **B 真实沙箱实测**：写入 `data/scripts/rank_demo.py` 后 `run_script(args={"n":5,"label":"demo"})` 返回 exit 0，stdout `{"n": 5, "label": "demo"}`；`list_scripts` 返回紧凑索引且不泄漏源码。
+- **run_command 实测**：本机 bwrap 不可用（`bwrap probe failed: loopback: Failed RTM_NEWADDR: Operation not permitted`）时自动降级为 rlimits + PEP 578 audit hook + 路径白名单，白名单命令仍可正常执行且写入 audit 日志；`sh -c`、路径穿越、绝对路径、URL、裸文件名均被静态策略或沙箱拦截。
+
+### 遇到的问题及解决
+
+- **run_command 路径语义错误**：首版沙箱以 `cwd=data` 运行而 argv 仍写 `data/hello.txt`，实际访问 `data/data/...` exit 1；修正为统一 cwd=USER_ROOT、所有路径必须带虚拟前缀，并让静态策略直接拒绝绝对路径和 `~`。
+- **管线重构导致 `test_agent_action_parser.py` 批量失败**：测试通过私有 loader exec `main.py` 且未注册 `sys.modules`，`pipeline_stages` 内 `from Backend import main` 拿到另一模块实例，mock patch 失效；通过 `backend=` 显式注入、`_GlobalsProxy` 与 `_backend_module()` 解决，测试恢复全绿。
+- **`generate_report` 正则 gate 被判定反智能**：删除 `user_declined_generate_report`，把“是否询问/是否生成”交回模型与 prompt 契约，未采用 prompt 禁令或删改消息的绕行方案。
+- **前端图标未导入**：`AgentChat.jsx` 使用 `FilePen` 但未导入，改为已导入的 `Pencil`。
+- **pytest 异步用例报错**：`asyncio.get_event_loop().run_until_complete` 在无事件循环环境失败，统一改为 `asyncio.run`。
+- **测试断言与实际数据不符**：catalog 测试 target_key 期望 `cd8` 实际为 `cd8_aa22_137`，按真实聚合结果修正断言。
+
+### 下一步计划
+
+- 真实会话回归 `run_command` 的 Security Reviewer 命中率与误报，按需调整命令白名单、confirm 交互文案与前端确认卡。
+- 把 `run_script / list_scripts / run_recipe / run_pipeline_stage` 组织成可演示的真实科研 case（跨 run 复算、批量重评估、报告脚本沉淀），补齐 WIKI 示例并复测。
+- 持续观察 harness 中仍可能限制模型能力的硬编码分支，按“状态驱动、单一所有权”原则继续收敛；为 `run_recipe` / `run_pipeline_stage` 增加更多真实失败路径测试与运维审计看板。
+- 跟进方案 C 遗留的低风险清理（仅清理确定无引用的旧分支与提示词），坚持不删改持久化消息、不用 prompt 禁令绕过流程缺陷。
